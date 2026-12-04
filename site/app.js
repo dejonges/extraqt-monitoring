@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.1 (2026-12-04)";
+const VERSION = "v0.2 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -347,7 +347,7 @@ function drawTable() {
   });
   tb.innerHTML = rows.map((r) => `<tr data-m="${esc(r.inst.m)}">
     <td class="l"><span class="badge ${r.st.cls}">${r.st.text}</span></td>
-    <td class="l"><div class="name">${esc(nameOf(r.inst.m))}</div><div class="uuid">${esc(PROFILES[r.inst.type].label)} · ${esc(r.inst.m.slice(0, 8))}</div></td>
+    <td class="l"><div class="name">${esc(nameOf(r.inst.m))}</div><div class="uuid">${state.config[r.inst.m]?.location ? esc(state.config[r.inst.m].location) + " · " : ""}${esc(PROFILES[r.inst.type].label)} · ${esc(r.inst.m.slice(0, 8))}</div></td>
     <td class="l">${ago(r.inst.lastTime)}</td>
     <td>${fmt(r.heatNow)}</td><td>${fmt(r.copNow)}</td><td>${fmt(r.src)} / ${fmt(r.srcOut)}</td>
     <td>${fmt(r.h24, 0)}</td><td>${fmt(r.spf24, 2)}</td><td>${fmt(r.h7, 0)}</td><td>${fmt(r.spf7, 2)}</td><td>${fmt(r.run7, 0)}</td></tr>`).join("")
@@ -424,7 +424,16 @@ async function renderDetail(m) {
     <div class="head">
       <div><a href="#/">← Alle installaties</a>
         <h2 style="margin-top:6px">${esc(nameOf(m))} <span class="badge ${st.cls}">${st.text}</span></h2>
-        <div class="muted">${esc(typeLabel)}${cfg.location ? " · " + esc(cfg.location) : ""} · ${esc(m)} · laatste data ${ago(inst.lastTime)}</div></div>
+        <div class="muted">${esc(typeLabel)}${cfg.location ? " · " + esc(cfg.location) : ""} · ${esc(m)} · laatste data ${ago(inst.lastTime)}
+          · <a href="#" id="editMeta">Naam wijzigen</a></div>
+        ${cfg.note ? `<div class="note">${esc(cfg.note)}</div>` : ""}
+        <form id="metaForm" class="card row" style="margin-top:8px" hidden>
+          <input id="mName" placeholder="Naam" value="${esc(cfg.name || "")}">
+          <input id="mLoc" placeholder="Locatie" value="${esc(cfg.location || "")}">
+          <input id="mNote" placeholder="Opmerking" value="${esc(cfg.note || "")}" style="min-width:220px">
+          <label class="muted"><input type="checkbox" id="mHidden" ${cfg.hidden ? "checked" : ""}> verbergen in lijst</label>
+          <button class="primary" type="submit">Bewaren</button><span id="mMsg" class="muted"></span>
+        </form></div>
       <div class="row">
         <div class="seg" id="periods">${PERIODS.map((p) => `<button data-k="${p.k}" class="${!customRange && p.k === detailPeriod.k ? "on" : ""}">${p.label}</button>`).join("")}</div>
         <input type="date" id="from"> <span class="muted">tot</span> <input type="date" id="to"> <button id="applyRange">Toon</button>
@@ -447,6 +456,17 @@ async function renderDetail(m) {
       <div class="chart tall" id="cSens"><div class="spin">Kies een of meer sensoren.</div></div></div>
     <details class="card"><summary>Alle huidige waarden (${inst.sensors.size} sensoren)</summary>
       <input id="valFilter" placeholder="Filter…" style="margin:8px 0"><div class="tablewrap" id="dVals"></div></details>`;
+
+  $("#editMeta").addEventListener("click", (e) => { e.preventDefault(); $("#metaForm").hidden = !$("#metaForm").hidden; });
+  $("#metaForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const body = { name: $("#mName").value.trim(), location: $("#mLoc").value.trim(), note: $("#mNote").value.trim(), hidden: $("#mHidden").checked };
+    try {
+      await api("/installations/" + encodeURIComponent(m), { method: "PUT", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
+      state.config[m] = { ...(state.config[m] || {}), ...body };
+      renderDetail(m);
+    } catch (err) { $("#mMsg").textContent = "Bewaren mislukt: " + err.message; }
+  });
 
   $("#periods").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
     customRange = null; detailPeriod = PERIODS.find((p) => p.k === b.dataset.k); renderDetail(m);

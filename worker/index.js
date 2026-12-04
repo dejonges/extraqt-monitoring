@@ -3,7 +3,7 @@
 // - controleert het wachtwoord (DASHBOARD_PASSWORD) en geeft een sessie van 30 dagen
 // - laat enkel Flux-leesvragen op de ene bucket door
 // Secrets: INFLUX_URL, INFLUX_ORG, INFLUX_BUCKET, INFLUX_TOKEN, DASHBOARD_PASSWORD
-// Optioneel: INSTALLATIONS (JSON met namen per UUID; staat niet in de publieke repo)
+// Optioneel: INSTALLATIONS (JSON met namen per UUID). Namen die in het dashboard worden ingevuld, staan in KV (binding META).
 // Variabele: ALLOWED_ORIGINS (komma-gescheiden)
 
 const SESSION_DAYS = 30;
@@ -57,7 +57,7 @@ function cors(env, req) {
   const allowed = (env.ALLOWED_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean);
   const ok = allowed.includes(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
   return ok ? { "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Headers": "Authorization, Content-Type",
-    "Access-Control-Allow-Methods": "POST, GET, OPTIONS", "Access-Control-Max-Age": "86400", Vary: "Origin" } : { Vary: "Origin" };
+    "Access-Control-Allow-Methods": "POST, GET, PUT, OPTIONS", "Access-Control-Max-Age": "86400", Vary: "Origin" } : { Vary: "Origin" };
 }
 
 function json(obj, status, headers) {
@@ -82,12 +82,30 @@ export default {
       return json({ session: await newSession(env), days: SESSION_DAYS }, 200, h);
     }
 
-    if (url.pathname === "/installations" && req.method === "GET") {
+    if (url.pathname === "/installations" || url.pathname.startsWith("/installations/")) {
       const auth = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
       if (!(await validSession(env, auth))) return json({ error: "Niet aangemeld" }, 401, h);
-      let inst = {};
-      try { inst = JSON.parse(env.INSTALLATIONS || "{}"); } catch { inst = { _error: "INSTALLATIONS is geen geldige JSON" }; }
-      return json(inst, 200, h);
+      let base = {};
+      try { base = JSON.parse(env.INSTALLATIONS || "{}"); } catch { base = {}; }
+      const kv = env.META ? (await env.META.get("installations", "json")) || {} : {};
+      if (req.method === "GET") {
+        const out = { ...base };
+        for (const [k, v] of Object.entries(kv)) out[k] = { ...(out[k] || {}), ...v };
+        return json(out, 200, h);
+      }
+      if (req.method === "PUT" && env.META) {
+        const id = decodeURIComponent(url.pathname.slice("/installations/".length));
+        if (!id || id.length > 100) return json({ error: "Ongeldige id" }, 400, h);
+        const b = await req.json().catch(() => null);
+        if (!b || typeof b !== "object") return json({ error: "Ongeldige inhoud" }, 400, h);
+        const clean = {};
+        for (const k of ["name", "location", "note"]) if (typeof b[k] === "string") clean[k] = b[k].slice(0, 200);
+        if (typeof b.hidden === "boolean") clean.hidden = b.hidden;
+        kv[id] = clean;
+        await env.META.put("installations", JSON.stringify(kv));
+        return json({ ok: true, [id]: clean }, 200, h);
+      }
+      return json({ error: "Niet toegelaten" }, 405, h);
     }
 
     if (url.pathname === "/query" && req.method === "POST") {

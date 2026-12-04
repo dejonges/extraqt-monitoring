@@ -59,6 +59,13 @@ jobs:
           if ! printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | grep -qE '^[0-9a-f]{32}$'; then
             echo "::error::CLOUDFLARE_ACCOUNT_ID ziet er niet uit als een Account ID (verwacht 32 tekens 0-9/a-f, nu ${#CLOUDFLARE_ACCOUNT_ID} tekens)"; exit 1
           fi
+          # KV-namespace voor namen/locaties (eenmalig aanmaken, daarna hergebruiken)
+          KV=$($W kv namespace list 2>/dev/null | python3 -c 'import json,sys; s=sys.stdin.read(); d=json.loads(s[s.index("["):]); print(next((n["id"] for n in d if n["title"].endswith("extraqt-meta")), ""))' || true)
+          if [ -z "$KV" ]; then
+            $W kv namespace create extraqt-meta
+            KV=$($W kv namespace list | python3 -c 'import json,sys; s=sys.stdin.read(); d=json.loads(s[s.index("["):]); print(next(n["id"] for n in d if n["title"].endswith("extraqt-meta")))')
+          fi
+          printf '\n[[kv_namespaces]]\nbinding = "META"\nid = "%s"\n' "$KV" >> wrangler.toml
           $W deploy 2>&1 | tee deploy.log
           U=$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' deploy.log | head -1)
           python3 -c 'import json,os; print(json.dumps({k: os.environ.get(k) or ("{}" if k == "INSTALLATIONS" else "") for k in ["INFLUX_URL","INFLUX_ORG","INFLUX_BUCKET","INFLUX_TOKEN","DASHBOARD_PASSWORD","INSTALLATIONS"]}))' > "$RUNNER_TEMP/s.json"

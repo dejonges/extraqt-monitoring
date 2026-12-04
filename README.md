@@ -19,7 +19,7 @@ Hoofdpagina met alle installaties, KPI's en meldingen; doorklikken naar een deta
    - `CLOUDFLARE_API_TOKEN` (sjabloon "Edit Cloudflare Workers") en `CLOUDFLARE_ACCOUNT_ID`
    - `INFLUX_URL`, `INFLUX_ORG`, `INFLUX_BUCKET`, `INFLUX_TOKEN`
    - `DASHBOARD_PASSWORD`
-   - optioneel `INSTALLATIONS`: namen per UUID (blijft zo uit de publieke repo), bv.
+   - optioneel `INSTALLATIONS`: namen per UUID als startwaarde (namen kan je ook in het dashboard zelf invullen via "Naam wijzigen"; die worden bewaard in Cloudflare KV), bv.
      `{"018d168d-017f-7adc-8bb9-64ef0e983d60": {"name": "Project X", "location": "Gent"}, "telegraf_test": {"hidden": true}}`
 
 ## Meldingen (eigen analyses)
