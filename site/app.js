@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.5 (2026-12-04)";
+const VERSION = "v0.5.1 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -697,10 +697,13 @@ async function renderAnalyses(inst, P, S) {
     { x: sig.map((o) => o.out), y: sig.map((o) => o.heat), text: sig.map((o) => o.d), name: "Dagen", type: "scatter", mode: "markers", marker: { color: css("--s1"), size: 8, opacity: 0.7 }, hovertemplate: "%{text}: %{x:.1f} °C → %{y:.0f} kWh" },
     fit && { x: xr, y: xr.map((x) => fit.a + fit.b * x), name: "Trend", type: "scatter", mode: "lines", line: { color: css("--ink-2"), width: 2, dash: "dash" }, hoverinfo: "skip" },
   ], "kWh/dag", { hovermode: "closest", showlegend: false, xaxis: { type: "linear", title: { text: "Buiten daggemiddelde °C" } } });
-  $("#aSigNote").textContent = fit && fit.b < 0
-    ? `≈ ${fmt(-fit.b, 1)} kWh extra per graad kouder · warmtevraag valt weg rond ${fmt(-fit.a / fit.b)} °C · R² ${fmt(fit.r2, 2)} · enkel warmte van de WP (geen back-up).`
-    : `${sig.length} dagen; te weinig spreiding in buitentemperatuur voor een trend.`;
-
+  {
+    const bal = fit && fit.b < 0 ? -fit.a / fit.b : null;
+    const good = fit && fit.b < 0 && fit.r2 >= 0.5;
+    $("#aSigNote").textContent = good
+      ? `≈ ${fmt(-fit.b, 1)} kWh extra per graad kouder${bal > 0 && bal < 30 ? ` · warmtevraag valt weg rond ${fmt(bal)} °C` : ""} · R² ${fmt(fit.r2, 2)} · ${sig.length} dagen · enkel warmte van de WP (geen back-up).`
+      : `${sig.length} dagen; nog geen duidelijk verband (R² ${fit ? fmt(fit.r2, 2) : "–"}). Kies 90 d of 1 jaar voor een betrouwbare trend.`;
+  }
   const monthly = P.ms > 62 * 86400e3 || (P.k === "custom" && customRange.to - customRange.from > 62 * 86400e3);
   const keyOf = (d) => (monthly ? d.slice(0, 7) : d);
   const shiftYear = (k, n) => String(+k.slice(0, 4) - n) + k.slice(4);
