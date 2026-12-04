@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.2 (2026-12-04)";
+const VERSION = "v0.3 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -34,20 +34,14 @@ const PROFILES = {
     alarmRe: "^(Al_|Alarma_|Alarm_Staus_|Apagado_Seguridad)",
   },
   bms: {
-    label: "Eigen regeling (BMS)",
-    match: (s) => s.has("801EQ04_Actueel_vermogen_warmtepomp"),
+    label: "Enkel bronmeting",
+    match: (s) => s.has("201TT01_Intredetemperatuur_Aquathermie_wisselaar") || s.has("801EQ04_Actueel_vermogen_warmtepomp"),
+    // Stijn 04/12: hier wordt enkel de bron gemeten, niet gekoppeld aan een warmtepomp → geen warmte/SPF
     map: {
-      heat: ["301WQ01_Totaal_actueel_geleverd_vermogen_aan_verbruikerszijde"],
-      elec: ["801EQ04_Actueel_vermogen_warmtepomp"],
       evap: ["301WP01_Berekend_vermogen_verdamperzijde_warmtepomp"],
-      srcIn: ["301TT02_Intredetemperatuur_verdamperzijde_warmtepomp"],
-      srcOut: ["301TT01_Uittredetemperatuur_verdamperzijde_warmtepomp"],
-      lakeIn: ["201TT01_Intredetemperatuur_Aquathermie_wisselaar"],
-      lakeOut: ["201TT02_Uittredetemperatuur_Aquathermie_wisselaar"],
-      sup: ["301TT11A_Aanvoertemperatuur_aan_verbruikerszijde"], ret: ["301TT11B_Retourtemperatuur_aan_verbruikerszijde"],
+      srcOut: ["201TT01_Intredetemperatuur_Aquathermie_wisselaar"],  // naar de meerwisselaar (koudste punt)
+      srcIn: ["201TT02_Uittredetemperatuur_Aquathermie_wisselaar"],  // terug uit het meer
       out: ["100TT01_Buitentemperatuur_meting"], srcFlow: ["201FT01_Flowmeter_Aquathermie_wisselaar"],
-      pumpCond: ["801EQ02_Actueel_vermogen_circulatiepomp_condensorzijde_warmtepomp"],
-      pumpEvap: ["801EQ03_Actueel_vermogen_circulatiepomp_verdamperzijde_warmtepomp"],
     },
     alarmRe: null,
   },
@@ -55,7 +49,7 @@ const PROFILES = {
 
 const LABELS = {
   heat: "Warmte (condensor)", elec: "Elektrisch WP", evap: "Bron (verdamper)", cop: "COP (toestel)",
-  srcIn: "Bron → WP", srcOut: "WP → bron", lakeIn: "Meerwisselaar in", lakeOut: "Meerwisselaar uit",
+  srcIn: "Terug uit bron", srcOut: "Naar bron (koudste)", lakeIn: "Meerwisselaar in", lakeOut: "Meerwisselaar uit",
   sup: "Aanvoer afgifte", ret: "Retour afgifte", out: "Buiten", superheat: "Oververhitting",
   evapT: "Verdampingstemp.", condT: "Condensatietemp.", srcP: "Druk bronkring", prodP: "Druk afgiftekring",
   rpm: "Compressor", starts: "Starts (teller)", dhw: "Sanitair warm water", srcFlow: "Debiet meerwisselaar",
