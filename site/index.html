@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>EXTRAQT Monitoring</title>
+<link rel="stylesheet" href="style.css">
+<script src="config.js"></script>
+<script src="lib/plotly.min.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/"><span class="logo">EXTRAQT</span><span class="sub">Monitoring closed-loop</span></a>
+  <nav>
+    <button id="refresh" class="ghost" title="Opnieuw laden">Vernieuwen</button>
+    <button id="logout" class="ghost">Afmelden</button>
+  </nav>
+</header>
+
+<main id="app"></main>
+
+<section id="login" class="login" hidden>
+  <form id="loginForm" class="card">
+    <h1>EXTRAQT Monitoring</h1>
+    <p class="muted">Voer het wachtwoord in om het dashboard te openen.</p>
+    <input id="pw" type="password" autocomplete="current-password" placeholder="Wachtwoord" required>
+    <button type="submit" class="primary">Openen</button>
+    <p id="loginErr" class="err" hidden></p>
+  </form>
+</section>
+
+<footer class="foot muted">Data live uit InfluxDB · <span id="ver">v0.1</span></footer>
+<script src="app.js"></script>
+</body>
+</html>

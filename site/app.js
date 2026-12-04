@@ -1,0 +1,609 @@
+/* EXTRAQT Monitoring – closed-loop installaties
+ * Alle data komt live uit InfluxDB via de proxy (window.EXTRAQT_PROXY).
+ * Elke installatie = één measurement (UUID); sensoren zitten in de tag SensorID, waarde in veld "Value".
+ */
+"use strict";
+
+const VERSION = "v0.1 (2026-12-04)";
+const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
+const SKEY = "extraqt.session";
+
+// ---------- instellingen voor meldingen (eigen analyses) ----------
+const RULES = {
+  offlineMin: 15,      // geen data langer dan dit = offline
+  brineMinC: -3,       // brine naar de bron (TIP) kouder dan dit = waarschuwing
+  copMin: 2.5,         // SPF over 24 u lager dan dit (bij voldoende draaiuren) = waarschuwing
+  srcDtMax: 5,         // ΔT bronzijde (TRP − TIP) groter dan dit tijdens werking = debietprobleem?
+  srcDtMin: 0.3,       // ΔT bronzijde kleiner dan dit tijdens werking = sensor/flow verdacht
+  runKw: 0.5,          // warmtepomp telt als "in werking" boven dit thermisch vermogen
+};
+
+// ---------- profielen: welke SensorID betekent wat ----------
+// Elke sleutel heeft kandidaten; de eerste die bij de installatie bestaat, wordt gebruikt.
+const PROFILES = {
+  ecoforest: {
+    label: "Ecoforest",
+    match: (s) => s.has("CondPwr") && s.has("ElecConsumptPwr"),
+    map: {
+      heat: ["CondPwr"], elec: ["ElecConsumptPwr"], evap: ["EvapPwr"], cop: ["COP"],
+      srcIn: ["TRP"], srcOut: ["TIP"], sup: ["TIC"], ret: ["TRC"], out: ["T_exterior_medida"],
+      superheat: ["Superheat"], evapT: ["EvapTemp", "Evaporation_Temperature"], condT: ["CondTemp", "Condensation_Temperature"],
+      srcP: ["PCP", "Brine_circuit_press"], prodP: ["PCC", "Prod_circuit_press"], rpm: ["Compressor_RPM", "Speed"],
+      starts: ["Starts_counter"], dhw: ["DHW_temp", "TAC"],
+    },
+    alarmRe: "^(Al_|Alarma_|Alarm_Staus_|Apagado_Seguridad)",
+  },
+  bms: {
+    label: "Eigen regeling (BMS)",
+    match: (s) => s.has("801EQ04_Actueel_vermogen_warmtepomp"),
+    map: {
+      heat: ["301WQ01_Totaal_actueel_geleverd_vermogen_aan_verbruikerszijde"],
+      elec: ["801EQ04_Actueel_vermogen_warmtepomp"],
+      evap: ["301WP01_Berekend_vermogen_verdamperzijde_warmtepomp"],
+      srcIn: ["301TT02_Intredetemperatuur_verdamperzijde_warmtepomp"],
+      srcOut: ["301TT01_Uittredetemperatuur_verdamperzijde_warmtepomp"],
+      lakeIn: ["201TT01_Intredetemperatuur_Aquathermie_wisselaar"],
+      lakeOut: ["201TT02_Uittredetemperatuur_Aquathermie_wisselaar"],
+      sup: ["301TT11A_Aanvoertemperatuur_aan_verbruikerszijde"], ret: ["301TT11B_Retourtemperatuur_aan_verbruikerszijde"],
+      out: ["100TT01_Buitentemperatuur_meting"], srcFlow: ["201FT01_Flowmeter_Aquathermie_wisselaar"],
+      pumpCond: ["801EQ02_Actueel_vermogen_circulatiepomp_condensorzijde_warmtepomp"],
+      pumpEvap: ["801EQ03_Actueel_vermogen_circulatiepomp_verdamperzijde_warmtepomp"],
+    },
+    alarmRe: null,
+  },
+};
+
+const LABELS = {
+  heat: "Warmte (condensor)", elec: "Elektrisch WP", evap: "Bron (verdamper)", cop: "COP (toestel)",
+  srcIn: "Bron → WP", srcOut: "WP → bron", lakeIn: "Meerwisselaar in", lakeOut: "Meerwisselaar uit",
+  sup: "Aanvoer afgifte", ret: "Retour afgifte", out: "Buiten", superheat: "Oververhitting",
+  evapT: "Verdampingstemp.", condT: "Condensatietemp.", srcP: "Druk bronkring", prodP: "Druk afgiftekring",
+  rpm: "Compressor", starts: "Starts (teller)", dhw: "Sanitair warm water", srcFlow: "Debiet meerwisselaar",
+  pumpCond: "Pomp condensorzijde", pumpEvap: "Pomp verdamperzijde",
+};
+
+const SYSTEM_MEAS = /^(cpu|disk|diskio|kernel|mem|net|processes|swap|system|telegraf.*)$/;
+const UUIDISH = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+// ---------- hulpfuncties ----------
+const $ = (sel, el = document) => el.querySelector(sel);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const fmt = (v, d = 1) => (v == null || !isFinite(v) ? "–" : Number(v).toLocaleString("nl-BE", { minimumFractionDigits: d, maximumFractionDigits: d }));
+const fmtTime = (t) => (t ? new Date(t).toLocaleString("nl-BE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "–");
+function ago(t) {
+  if (!t) return "nooit";
+  const m = (Date.now() - new Date(t)) / 60000;
+  if (m < 2) return "zonet";
+  if (m < 90) return `${Math.round(m)} min geleden`;
+  if (m < 48 * 60) return `${Math.round(m / 60)} u geleden`;
+  return `${Math.round(m / 1440)} dagen geleden`;
+}
+const fluxStr = (s) => JSON.stringify(String(s));
+const orEq = (col, vals) => vals.map((v) => `r.${col} == ${fluxStr(v)}`).join(" or ");
+
+// ---------- API ----------
+function session() { try { return localStorage.getItem(SKEY) || ""; } catch { return ""; } }
+function setSession(s) { try { s ? localStorage.setItem(SKEY, s) : localStorage.removeItem(SKEY); } catch {} }
+
+class AuthError extends Error {}
+
+async function api(path, opts = {}) {
+  if (!PROXY) throw new Error("Proxy-adres ontbreekt (config.js)");
+  const r = await fetch(PROXY + path, { ...opts, headers: { Authorization: "Bearer " + session(), ...(opts.headers || {}) } });
+  if (r.status === 401) { setSession(""); showLogin(); throw new AuthError("Niet aangemeld"); }
+  if (!r.ok) {
+    let msg = r.status + "";
+    try { const j = await r.json(); msg = j.error + (j.detail ? ": " + j.detail : ""); } catch {}
+    throw new Error(msg);
+  }
+  return r;
+}
+
+// Flux-vraag → rijen (objecten). Annotated CSV met blokken per tabel.
+function parseCsvLine(line) {
+  const out = []; let cur = ""; let q = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) {
+      if (c === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += c;
+    } else if (c === '"') q = true;
+    else if (c === ",") { out.push(cur); cur = ""; }
+    else cur += c;
+  }
+  out.push(cur);
+  return out;
+}
+function parseFluxCsv(text) {
+  const rows = []; let head = null;
+  for (const raw of text.split(/\r?\n/)) {
+    if (!raw.trim()) { head = null; continue; }
+    if (raw.startsWith("#")) continue;
+    const cells = parseCsvLine(raw);
+    if (!head) { head = cells; continue; }
+    if (cells.join() === head.join()) continue;
+    const o = {};
+    head.forEach((h, i) => { if (h && h !== "result" && h !== "table") o[h] = cells[i]; });
+    rows.push(o);
+  }
+  return rows;
+}
+async function flux(q) {
+  const r = await api("/query", { method: "POST", body: q, headers: { "Content-Type": "text/plain" } });
+  return parseFluxCsv(await r.text());
+}
+
+// eenvoudige wachtrij: max N gelijktijdige vragen
+function limiter(n) {
+  let active = 0; const queue = [];
+  const next = () => { if (active >= n || !queue.length) return; active++; const { fn, res, rej } = queue.shift(); fn().then(res, rej).finally(() => { active--; next(); }); };
+  return (fn) => new Promise((res, rej) => { queue.push({ fn, res, rej }); next(); });
+}
+const limit = limiter(6);
+
+// ---------- data per installatie ----------
+const state = { config: {}, list: null, inst: {} };
+
+const BASE = (m, range) => `from(bucket: "BUCKET") |> range(${range}) |> filter(fn: (r) => r._measurement == ${fluxStr(m)} and r._field == "Value")`;
+
+async function loadLatest(m) {
+  const rows = await flux(`${BASE(m, "start: -30d")} |> last() |> keep(columns: ["_time", "_value", "SensorID"])`);
+  const latest = {}; let lastTime = null;
+  for (const r of rows) {
+    if (!r.SensorID) continue;
+    latest[r.SensorID] = { v: parseFloat(r._value), t: r._time };
+    if (!lastTime || r._time > lastTime) lastTime = r._time;
+  }
+  const sensors = new Set(Object.keys(latest));
+  let type = null;
+  for (const [k, p] of Object.entries(PROFILES)) if (p.match(sensors)) { type = k; break; }
+  const map = {};
+  if (type) for (const [k, cands] of Object.entries(PROFILES[type].map)) { const hit = cands.find((c) => sensors.has(c)); if (hit) map[k] = hit; }
+  return { m, latest, lastTime, sensors, type, map };
+}
+
+// uurgemiddelden van warmte en elektriciteit (kW → kWh per uur)
+async function loadHourly(inst, range) {
+  const ids = [inst.map.heat, inst.map.elec].filter(Boolean);
+  if (!ids.length) return [];
+  const rows = await flux(`${BASE(inst.m, range)} |> filter(fn: (r) => ${orEq("SensorID", ids)}) |> aggregateWindow(every: 1h, fn: mean, createEmpty: false) |> keep(columns: ["_time", "_value", "SensorID"])`);
+  const byT = new Map();
+  for (const r of rows) {
+    const o = byT.get(r._time) || { t: r._time, heat: null, elec: null };
+    const v = parseFloat(r._value);
+    if (r.SensorID === inst.map.heat) o.heat = v; else if (r.SensorID === inst.map.elec) o.elec = v;
+    byT.set(r._time, o);
+  }
+  return [...byT.values()].sort((a, b) => (a.t < b.t ? -1 : 1));
+}
+
+async function loadAlarmMax(inst, range) {
+  const re = inst.type && PROFILES[inst.type].alarmRe;
+  if (!re) return [];
+  const rows = await flux(`${BASE(inst.m, range)} |> filter(fn: (r) => r.SensorID =~ /${re}/) |> max() |> filter(fn: (r) => r._value > 0) |> keep(columns: ["_time", "_value", "SensorID"])`);
+  return rows.map((r) => ({ id: r.SensorID, t: r._time, v: parseFloat(r._value) }));
+}
+
+function energy(hours, sinceMs) {
+  let heat = 0, elec = 0, run = 0, n = 0;
+  for (const h of hours) {
+    if (new Date(h.t).getTime() <= sinceMs) continue;
+    n++;
+    if (h.heat != null) heat += h.heat;
+    if (h.elec != null) elec += h.elec;
+    if ((h.heat ?? 0) > RULES.runKw) run++;
+  }
+  return { heat, elec, spf: elec > 0.5 ? heat / elec : null, run, n };
+}
+
+function activeAlarms(inst) {
+  const re = inst.type && PROFILES[inst.type].alarmRe;
+  if (!re) return [];
+  const rx = new RegExp(re);
+  return Object.entries(inst.latest).filter(([k, o]) => rx.test(k) && o.v > 0).map(([k]) => k);
+}
+
+// eigen analyses → lijst meldingen {level, text}
+function evaluate(inst) {
+  const out = [];
+  const L = inst.latest; const M = inst.map;
+  const val = (k) => (M[k] && L[M[k]] ? L[M[k]].v : null);
+  const minAgo = inst.lastTime ? (Date.now() - new Date(inst.lastTime)) / 60000 : Infinity;
+  if (minAgo > RULES.offlineMin) out.push({ level: "critical", text: `Geen data sinds ${inst.lastTime ? fmtTime(inst.lastTime) : "30+ dagen"}` });
+  const act = activeAlarms(inst);
+  if (act.length) out.push({ level: "critical", text: `Actief alarm: ${act.join(", ")}` });
+  if (inst.alarms7d && inst.alarms7d.length) {
+    const past = inst.alarms7d.filter((a) => !act.includes(a.id)).map((a) => a.id);
+    if (past.length) out.push({ level: "warning", text: `Alarm in laatste 7 dagen: ${past.join(", ")}` });
+  }
+  const running = (val("heat") ?? 0) > RULES.runKw;
+  const tOut = val("srcOut"), tIn = val("srcIn");
+  if (minAgo <= RULES.offlineMin) {
+    if (tOut != null && tOut < RULES.brineMinC) out.push({ level: "warning", text: `Brine naar bron ${fmt(tOut)} °C (< ${RULES.brineMinC} °C)` });
+    if (running && tOut != null && tIn != null) {
+      const dt = tIn - tOut;
+      if (dt > RULES.srcDtMax) out.push({ level: "warning", text: `ΔT bronzijde ${fmt(dt)} K: laag debiet?` });
+      if (dt < RULES.srcDtMin) out.push({ level: "warning", text: `ΔT bronzijde ${fmt(dt)} K: sensor of debiet nakijken` });
+    }
+  }
+  if (inst.e24 && inst.e24.run >= 3 && inst.e24.spf != null && inst.e24.spf < RULES.copMin)
+    out.push({ level: "warning", text: `SPF 24 u ${fmt(inst.e24.spf, 2)} (< ${RULES.copMin})` });
+  return out;
+}
+
+function statusOf(inst) {
+  if (inst.error) return { cls: "offline", text: "Fout" };
+  if (!inst.lastTime) return { cls: "offline", text: "Geen data" };
+  const issues = inst.issues || [];
+  if (issues.some((i) => i.text.startsWith("Geen data"))) return { cls: "offline", text: "Offline" };
+  if (issues.some((i) => i.level === "critical")) return { cls: "critical", text: "Alarm" };
+  if (issues.some((i) => i.level === "warning")) return { cls: "warning", text: "Let op" };
+  return { cls: "ok", text: "OK" };
+}
+
+const nameOf = (m) => (state.config[m] && state.config[m].name) || m.slice(0, 8);
+
+// ---------- login ----------
+function showLogin() {
+  $("#login").hidden = false;
+  setTimeout(() => $("#pw").focus(), 50);
+}
+$("#loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("#loginErr").hidden = true;
+  try {
+    const r = await fetch(PROXY + "/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: $("#pw").value }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    setSession(j.session);
+    $("#pw").value = "";
+    $("#login").hidden = true;
+    start();
+  } catch (err) {
+    $("#loginErr").textContent = err.message;
+    $("#loginErr").hidden = false;
+  }
+});
+$("#logout").addEventListener("click", () => { setSession(""); location.hash = "#/"; showLogin(); });
+$("#refresh").addEventListener("click", () => { state.list = null; state.inst = {}; route(); });
+$("#ver").textContent = VERSION;
+
+// ---------- overzicht ----------
+async function loadList() {
+  if (state.list) return state.list;
+  const rows = await flux(`import "influxdata/influxdb/schema"\nschema.measurements(bucket: "BUCKET", start: -3650d)`);
+  const all = rows.map((r) => r._value).filter(Boolean);
+  state.list = all.filter((m) => !SYSTEM_MEAS.test(m) && (UUIDISH.test(m) || state.config[m]));
+  return state.list;
+}
+
+const SORT = { key: "status", dir: 1 };
+const STATUS_ORDER = { critical: 0, warning: 1, offline: 2, ok: 3 };
+
+async function renderOverview() {
+  const app = $("#app");
+  app.innerHTML = `
+    <div class="head"><div><h2>Installaties</h2><div class="muted">Warmtepompen op een gesloten bron · live uit InfluxDB</div></div>
+      <div class="muted" id="ovProgress">Laden…</div></div>
+    <div class="tiles" id="ovTiles"></div>
+    <div class="card" style="margin-bottom:16px"><h3>Meldingen</h3><ul class="issues" id="ovIssues"><li class="muted">Bezig met analyseren…</li></ul></div>
+    <div class="card tablewrap"><table id="ovTable"><thead><tr>
+      <th data-k="status" class="l">Status</th><th data-k="name" class="l">Installatie</th><th data-k="last" class="l">Laatste data</th>
+      <th data-k="heatNow">Warmte nu<br>kW</th><th data-k="copNow">COP nu</th><th data-k="src">Bron in/uit<br>°C</th>
+      <th data-k="h24">Warmte 24 u<br>kWh</th><th data-k="spf24">SPF 24 u</th><th data-k="h7">Warmte 7 d<br>kWh</th><th data-k="spf7">SPF 7 d</th><th data-k="run7">Draaiuren 7 d</th>
+    </tr></thead><tbody></tbody></table>
+    <p class="note">SPF = geleverde warmte ÷ elektrisch verbruik warmtepomp (uurgemiddelden). Draaiuren = uren met warmte &gt; ${RULES.runKw} kW.</p></div>
+    <details class="card" style="margin-top:16px" id="ovOther"><summary>Andere meetreeksen en installaties zonder data</summary><div id="ovOtherBody" class="tablewrap"></div></details>`;
+
+  app.querySelectorAll("th[data-k]").forEach((th) => th.addEventListener("click", () => {
+    SORT.dir = SORT.key === th.dataset.k ? -SORT.dir : 1; SORT.key = th.dataset.k; drawTable();
+  }));
+
+  const list = await loadList();
+  let done = 0;
+  const prog = () => { const p = $("#ovProgress"); if (p) p.textContent = done < list.length ? `${done}/${list.length} reeksen geladen…` : `Bijgewerkt ${fmtTime(new Date())}`; };
+  prog();
+  await Promise.all(list.map((m) => limit(async () => {
+    try {
+      if (!state.inst[m]) state.inst[m] = await loadLatest(m);
+      const inst = state.inst[m];
+      if (inst.type && inst.lastTime && !inst.hours) {
+        const [hours, alarms] = await Promise.all([loadHourly(inst, "start: -7d"), loadAlarmMax(inst, "start: -7d")]);
+        inst.hours = hours; inst.alarms7d = alarms;
+        inst.e24 = energy(hours, Date.now() - 86400e3);
+        inst.e7 = energy(hours, Date.now() - 7 * 86400e3);
+      }
+      inst.issues = evaluate(inst);
+    } catch (err) {
+      if (err instanceof AuthError) throw err;
+      state.inst[m] = { m, error: err.message, latest: {}, sensors: new Set(), map: {}, issues: [{ level: "critical", text: "Fout bij laden: " + err.message }] };
+    }
+    done++; prog(); drawTable();
+  })));
+  drawTable();
+}
+
+function rowData(inst) {
+  const L = inst.latest, M = inst.map;
+  const v = (k) => (M[k] && L[M[k]] ? L[M[k]].v : null);
+  const heatNow = v("heat"), elecNow = v("elec");
+  const copNow = v("cop") ?? (heatNow != null && elecNow > 0.3 ? heatNow / elecNow : null);
+  const st = statusOf(inst);
+  return {
+    inst, st, status: STATUS_ORDER[st.cls], name: nameOf(inst.m).toLowerCase(), last: inst.lastTime || "",
+    heatNow, copNow, src: v("srcIn"), srcOut: v("srcOut"),
+    h24: inst.e24?.heat, spf24: inst.e24?.spf, h7: inst.e7?.heat, spf7: inst.e7?.spf, run7: inst.e7?.run,
+  };
+}
+
+function drawTable() {
+  const tb = $("#ovTable tbody"); if (!tb) return;
+  const all = Object.values(state.inst);
+  const hp = all.filter((i) => i.type && !(state.config[i.m] || {}).hidden);
+  const rows = hp.map(rowData).sort((a, b) => {
+    const x = a[SORT.key], y = b[SORT.key];
+    if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1;
+    return (x < y ? -1 : x > y ? 1 : 0) * SORT.dir;
+  });
+  tb.innerHTML = rows.map((r) => `<tr data-m="${esc(r.inst.m)}">
+    <td class="l"><span class="badge ${r.st.cls}">${r.st.text}</span></td>
+    <td class="l"><div class="name">${esc(nameOf(r.inst.m))}</div><div class="uuid">${esc(PROFILES[r.inst.type].label)} · ${esc(r.inst.m.slice(0, 8))}</div></td>
+    <td class="l">${ago(r.inst.lastTime)}</td>
+    <td>${fmt(r.heatNow)}</td><td>${fmt(r.copNow)}</td><td>${fmt(r.src)} / ${fmt(r.srcOut)}</td>
+    <td>${fmt(r.h24, 0)}</td><td>${fmt(r.spf24, 2)}</td><td>${fmt(r.h7, 0)}</td><td>${fmt(r.spf7, 2)}</td><td>${fmt(r.run7, 0)}</td></tr>`).join("")
+    || `<tr><td colspan="11" class="l muted">Nog geen installaties geladen…</td></tr>`;
+  tb.querySelectorAll("tr[data-m]").forEach((tr) => tr.addEventListener("click", () => { location.hash = "#/i/" + encodeURIComponent(tr.dataset.m); }));
+
+  // tegels
+  const sts = rows.map((r) => r.st.cls);
+  const cnt = (c) => sts.filter((s) => s === c).length;
+  const sum = (k) => rows.reduce((a, r) => a + (r.inst.e24 ? r.inst.e24[k] : 0), 0);
+  const h = sum("heat"), e = sum("elec");
+  $("#ovTiles").innerHTML = [
+    tile("Installaties", rows.length, "", `${cnt("ok")} OK`),
+    tile("Alarm", cnt("critical"), "", "actief alarm"),
+    tile("Let op", cnt("warning"), "", "afwijking in analyse"),
+    tile("Offline", cnt("offline"), "", `geen data > ${RULES.offlineMin} min`),
+    tile("Warmte 24 u", fmt(h, 0), "kWh", "alle installaties"),
+    tile("SPF 24 u", fmt(e > 0 ? h / e : null, 2), "", "gewogen over alle installaties"),
+  ].join("");
+
+  // meldingen
+  const iss = [];
+  for (const r of rows) for (const i of r.inst.issues || []) iss.push({ ...i, m: r.inst.m });
+  iss.sort((a, b) => (a.level === b.level ? 0 : a.level === "critical" ? -1 : 1));
+  const ul = $("#ovIssues");
+  if (ul) ul.innerHTML = iss.length ? iss.map((i) => `<li><span class="badge ${i.level}">${i.level === "critical" ? "Alarm" : "Let op"}</span>
+      <a href="#/i/${encodeURIComponent(i.m)}">${esc(nameOf(i.m))}</a><span>${esc(i.text)}</span></li>`).join("")
+    : `<li class="muted">Geen meldingen.</li>`;
+
+  // andere reeksen
+  const others = all.filter((i) => !i.type || (state.config[i.m] || {}).hidden);
+  const body = $("#ovOtherBody");
+  if (body) body.innerHTML = `<table><thead><tr><th class="l">Reeks</th><th class="l">Sensoren</th><th class="l">Laatste data</th></tr></thead><tbody>${
+    others.sort((a, b) => ((b.lastTime || "") > (a.lastTime || "") ? 1 : -1)).map((i) => `<tr data-m="${esc(i.m)}"><td class="l">${esc(nameOf(i.m))} <span class="uuid">${esc(i.m)}</span></td>
+      <td class="l">${i.sensors ? i.sensors.size : 0}</td><td class="l">${ago(i.lastTime)}</td></tr>`).join("")}</tbody></table>`;
+  body?.querySelectorAll("tr[data-m]").forEach((tr) => tr.addEventListener("click", () => { location.hash = "#/i/" + encodeURIComponent(tr.dataset.m); }));
+}
+
+function tile(l, v, unit, d) {
+  return `<div class="tile"><div class="l">${esc(l)}</div><div class="v">${v}${unit ? `<small>${esc(unit)}</small>` : ""}</div><div class="d">${esc(d)}</div></div>`;
+}
+
+// ---------- detail ----------
+const PERIODS = [
+  { k: "24h", label: "24 u", range: "start: -24h", every: "5m", ms: 86400e3 },
+  { k: "7d", label: "7 d", range: "start: -7d", every: "15m", ms: 7 * 86400e3 },
+  { k: "30d", label: "30 d", range: "start: -30d", every: "1h", ms: 30 * 86400e3 },
+  { k: "90d", label: "90 d", range: "start: -90d", every: "3h", ms: 90 * 86400e3 },
+  { k: "1y", label: "1 jaar", range: "start: -365d", every: "1d", ms: 365 * 86400e3 },
+];
+let detailPeriod = PERIODS[1];
+let customRange = null;
+
+function periodSpec() {
+  if (!customRange) return detailPeriod;
+  const { from, to } = customRange;
+  const ms = to - from;
+  const every = ms <= 2 * 86400e3 ? "5m" : ms <= 10 * 86400e3 ? "15m" : ms <= 45 * 86400e3 ? "1h" : ms <= 120 * 86400e3 ? "3h" : "1d";
+  return { k: "custom", label: "eigen", range: `start: ${new Date(from).toISOString()}, stop: ${new Date(to).toISOString()}`, every, ms };
+}
+
+async function renderDetail(m) {
+  const app = $("#app");
+  app.innerHTML = `<div class="spin">Laden…</div>`;
+  if (!state.inst[m] || !state.inst[m].latest) state.inst[m] = await loadLatest(m);
+  const inst = state.inst[m];
+  if (!inst.issues) inst.issues = evaluate(inst);
+  const P = periodSpec();
+  const st = statusOf(inst);
+  const typeLabel = inst.type ? PROFILES[inst.type].label : "Onbekend type";
+  const cfg = state.config[m] || {};
+
+  app.innerHTML = `
+    <div class="head">
+      <div><a href="#/">← Alle installaties</a>
+        <h2 style="margin-top:6px">${esc(nameOf(m))} <span class="badge ${st.cls}">${st.text}</span></h2>
+        <div class="muted">${esc(typeLabel)}${cfg.location ? " · " + esc(cfg.location) : ""} · ${esc(m)} · laatste data ${ago(inst.lastTime)}</div></div>
+      <div class="row">
+        <div class="seg" id="periods">${PERIODS.map((p) => `<button data-k="${p.k}" class="${!customRange && p.k === detailPeriod.k ? "on" : ""}">${p.label}</button>`).join("")}</div>
+        <input type="date" id="from"> <span class="muted">tot</span> <input type="date" id="to"> <button id="applyRange">Toon</button>
+      </div>
+    </div>
+    <div class="tiles" id="dTiles"><div class="spin">Berekenen…</div></div>
+    <div class="card" style="margin-bottom:16px"><h3>Meldingen</h3><ul class="issues" id="dIssues"></ul></div>
+    <div class="grid2">
+      <div class="card"><h3>Vermogen (kW)</h3><div class="chart" id="cPower"></div></div>
+      <div class="card"><h3>COP (warmte ÷ elektrisch)</h3><div class="chart" id="cCop"></div></div>
+      <div class="card"><h3>Brontemperaturen (°C)</h3><div class="chart" id="cSrc"></div></div>
+      <div class="card"><h3>Afgifte en buiten (°C)</h3><div class="chart" id="cSup"></div></div>
+      <div class="card"><h3>Energie per dag (kWh)</h3><div class="chart" id="cDay"></div></div>
+      <div class="card"><h3>SPF per dag</h3><div class="chart" id="cSpf"></div></div>
+    </div>
+    <div class="card" style="margin-bottom:16px"><h3>Alarmen in deze periode</h3><div id="dAlarms" class="tablewrap muted">Laden…</div></div>
+    <div class="card" style="margin-bottom:16px"><h3>Sensor bekijken</h3>
+      <div class="row"><select id="sensSel" multiple size="1" style="min-width:260px"></select><button id="sensGo">Toon</button>
+      <span class="note">Cmd/Ctrl-klik om tot 4 sensoren te kiezen.</span></div>
+      <div class="chart tall" id="cSens"><div class="spin">Kies een of meer sensoren.</div></div></div>
+    <details class="card"><summary>Alle huidige waarden (${inst.sensors.size} sensoren)</summary>
+      <input id="valFilter" placeholder="Filter…" style="margin:8px 0"><div class="tablewrap" id="dVals"></div></details>`;
+
+  $("#periods").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+    customRange = null; detailPeriod = PERIODS.find((p) => p.k === b.dataset.k); renderDetail(m);
+  }));
+  if (customRange) { $("#from").valueAsNumber = customRange.from; $("#to").valueAsNumber = customRange.to - 86400e3; }
+  $("#applyRange").addEventListener("click", () => {
+    const f = $("#from").valueAsNumber, t = $("#to").valueAsNumber;
+    if (!isFinite(f) || !isFinite(t) || t < f) return;
+    customRange = { from: f, to: t + 86400e3 }; renderDetail(m);
+  });
+
+  // huidige waarden
+  const drawVals = () => {
+    const q = ($("#valFilter").value || "").toLowerCase();
+    const rows = Object.entries(inst.latest).filter(([k]) => k.toLowerCase().includes(q)).sort();
+    $("#dVals").innerHTML = `<table><thead><tr><th class="l">Sensor</th><th>Waarde</th><th class="l">Tijd</th></tr></thead><tbody>${
+      rows.map(([k, o]) => `<tr><td class="l">${esc(k)}</td><td>${fmt(o.v, 2)}</td><td class="l">${fmtTime(o.t)}</td></tr>`).join("")}</tbody></table>`;
+  };
+  $("#valFilter").addEventListener("input", drawVals); drawVals();
+
+  // sensorlijst
+  const sel = $("#sensSel");
+  sel.innerHTML = [...inst.sensors].sort().map((s) => `<option>${esc(s)}</option>`).join("");
+  sel.size = 6;
+  $("#sensGo").addEventListener("click", () => {
+    const ids = [...sel.selectedOptions].map((o) => o.value).slice(0, 4);
+    if (ids.length) plotSensors(inst, ids, P, "cSens");
+  });
+
+  if (!inst.type) {
+    $("#dTiles").innerHTML = `<div class="muted">Geen warmtepompprofiel herkend voor deze reeks; gebruik "Sensor bekijken".</div>`;
+    $("#dIssues").innerHTML = (inst.issues || []).map((i) => `<li><span class="badge ${i.level}">${i.level === "critical" ? "Alarm" : "Let op"}</span>${esc(i.text)}</li>`).join("") || `<li class="muted">Geen meldingen.</li>`;
+    $("#dAlarms").textContent = "–";
+    document.querySelectorAll(".grid2").forEach((g) => (g.hidden = true));
+    return;
+  }
+
+  // reeksen ophalen
+  const M = inst.map;
+  const keys = ["heat", "elec", "evap", "srcIn", "srcOut", "lakeIn", "lakeOut", "sup", "ret", "out"].filter((k) => M[k]);
+  const ids = keys.map((k) => M[k]);
+  const [series, alarms, hours] = await Promise.all([
+    flux(`${BASE(m, P.range)} |> filter(fn: (r) => ${orEq("SensorID", ids)}) |> aggregateWindow(every: ${P.every}, fn: mean, createEmpty: true) |> keep(columns: ["_time", "_value", "SensorID"])`),
+    PROFILES[inst.type].alarmRe
+      ? flux(`${BASE(m, P.range)} |> filter(fn: (r) => r.SensorID =~ /${PROFILES[inst.type].alarmRe}/) |> aggregateWindow(every: ${P.every}, fn: max, createEmpty: false) |> filter(fn: (r) => r._value > 0) |> keep(columns: ["_time", "_value", "SensorID"])`)
+      : Promise.resolve([]),
+    loadHourly(inst, P.range),
+  ]);
+  const S = {};
+  for (const r of series) {
+    const k = keys.find((kk) => M[kk] === r.SensorID); if (!k) continue;
+    (S[k] = S[k] || { x: [], y: [] });
+    S[k].x.push(r._time); S[k].y.push(r._value === "" ? null : parseFloat(r._value));
+  }
+
+  // KPI's over de periode
+  const e = energy(hours, 0);
+  const minOf = (k) => (S[k] ? Math.min(...S[k].y.filter((v) => v != null)) : null);
+  const avgOf = (k) => { if (!S[k]) return null; const a = S[k].y.filter((v) => v != null); return a.length ? a.reduce((x, y) => x + y, 0) / a.length : null; };
+  let starts = null;
+  if (S.heat && P.ms <= 8 * 86400e3) { starts = 0; let prev = null; for (const v of S.heat.y) { if (v == null) continue; const on = v > RULES.runKw; if (on && prev === false) starts++; prev = on; } }
+  const cover = hours.length / Math.max(1, Math.round(P.ms / 3600e3));
+  $("#dTiles").innerHTML = [
+    tile("Warmte", fmt(e.heat, 0), "kWh", "geleverd door WP"),
+    tile("Elektriciteit WP", fmt(e.elec, 0), "kWh", "compressor + regeling"),
+    tile("SPF", fmt(e.spf, 2), "", "warmte ÷ elektriciteit"),
+    tile("Draaiuren", fmt(e.run, 0), "u", `van ${hours.length} u met data`),
+    tile("Bron gemiddeld", `${fmt(avgOf("srcIn"))} / ${fmt(avgOf("srcOut"))}`, "°C", "in / uit"),
+    tile("Brine min. naar bron", fmt(minOf("srcOut")), "°C", `waarschuwing < ${RULES.brineMinC} °C`),
+    starts != null ? tile("Starts (geschat)", starts, "", `≈ ${fmt(starts / (P.ms / 86400e3), 1)} per dag`) : "",
+    tile("Datadekking", fmt(Math.min(100, cover * 100), 0), "%", "uren met meting"),
+  ].join("");
+
+  $("#dIssues").innerHTML = (inst.issues || []).map((i) => `<li><span class="badge ${i.level}">${i.level === "critical" ? "Alarm" : "Let op"}</span>${esc(i.text)}</li>`).join("") || `<li class="muted">Geen meldingen op dit moment.</li>`;
+
+  // alarmen samenvatten per sensor
+  const A = {};
+  for (const r of alarms) { const a = (A[r.SensorID] = A[r.SensorID] || { n: 0, first: r._time, last: r._time, max: 0 }); a.n++; if (r._time < a.first) a.first = r._time; if (r._time > a.last) a.last = r._time; a.max = Math.max(a.max, parseFloat(r._value)); }
+  const ak = Object.keys(A).sort();
+  $("#dAlarms").innerHTML = PROFILES[inst.type].alarmRe
+    ? (ak.length ? `<table><thead><tr><th class="l">Alarm</th><th>Intervallen actief (${P.every})</th><th class="l">Eerste</th><th class="l">Laatste</th><th>Max</th></tr></thead><tbody>${
+        ak.map((k) => `<tr><td class="l">${esc(k)}</td><td>${A[k].n}</td><td class="l">${fmtTime(A[k].first)}</td><td class="l">${fmtTime(A[k].last)}</td><td>${fmt(A[k].max, 1)}</td></tr>`).join("")}</tbody></table>`
+      : "Geen alarmen in deze periode.")
+    : "Dit type stuurt geen alarmbits door.";
+
+  // grafieken
+  const line = (k, color, dash) => S[k] && { x: S[k].x, y: S[k].y, name: LABELS[k], type: "scatter", mode: "lines", line: { color: css(color), width: 2, dash }, connectgaps: false, hovertemplate: "%{y:.1f}" };
+  plot("cPower", [line("heat", "--s1"), line("elec", "--s2"), line("evap", "--s3")], "kW");
+  plot("cSrc", [line("srcIn", "--s1"), line("srcOut", "--s7"), line("lakeIn", "--s3"), line("lakeOut", "--s4")], "°C",
+    { shapes: [{ type: "line", xref: "paper", x0: 0, x1: 1, y0: RULES.brineMinC, y1: RULES.brineMinC, line: { color: css("--critical"), width: 1, dash: "dot" } }] });
+  plot("cSup", [line("sup", "--s2"), line("ret", "--s5"), line("out", "--s6")], "°C");
+  if (S.heat && S.elec) {
+    const y = S.heat.y.map((h, i) => { const el = S.elec.y[i]; return h != null && el != null && el > 0.3 && h > RULES.runKw ? h / el : null; });
+    plot("cCop", [{ x: S.heat.x, y, name: "COP", type: "scatter", mode: "lines", line: { color: css("--s1"), width: 2 }, connectgaps: false, hovertemplate: "%{y:.2f}" }], "",
+      { showlegend: false, yaxis: { rangemode: "tozero" } });
+  }
+  // per dag (Brusselse dag)
+  const D = new Map();
+  for (const h of hours) {
+    const d = new Date(new Date(h.t).getTime() - 1).toLocaleDateString("sv-SE", { timeZone: "Europe/Brussels" });
+    const o = D.get(d) || { heat: 0, elec: 0 }; o.heat += h.heat ?? 0; o.elec += h.elec ?? 0; D.set(d, o);
+  }
+  const days = [...D.keys()].sort();
+  plot("cDay", [
+    { x: days, y: days.map((d) => D.get(d).heat), name: "Warmte", type: "bar", marker: { color: css("--s1") }, hovertemplate: "%{y:.0f} kWh" },
+    { x: days, y: days.map((d) => D.get(d).elec), name: "Elektriciteit", type: "bar", marker: { color: css("--s2") }, hovertemplate: "%{y:.0f} kWh" },
+  ], "kWh", { barmode: "group", bargap: 0.25, bargroupgap: 0.08 });
+  plot("cSpf", [{ x: days, y: days.map((d) => (D.get(d).elec > 1 ? D.get(d).heat / D.get(d).elec : null)), name: "SPF", type: "scatter", mode: "lines+markers",
+    line: { color: css("--s1"), width: 2 }, marker: { size: 8 }, hovertemplate: "%{y:.2f}" }], "", { showlegend: false, yaxis: { rangemode: "tozero" } });
+}
+
+async function plotSensors(inst, ids, P, el) {
+  $("#" + el).innerHTML = `<div class="spin">Laden…</div>`;
+  const rows = await flux(`${BASE(inst.m, P.range)} |> filter(fn: (r) => ${orEq("SensorID", ids)}) |> aggregateWindow(every: ${P.every}, fn: mean, createEmpty: true) |> keep(columns: ["_time", "_value", "SensorID"])`);
+  const colors = ["--s1", "--s2", "--s3", "--s4"];
+  const traces = ids.map((id, i) => {
+    const rr = rows.filter((r) => r.SensorID === id);
+    return { x: rr.map((r) => r._time), y: rr.map((r) => (r._value === "" ? null : parseFloat(r._value))), name: id, type: "scatter", mode: "lines", line: { color: css(colors[i]), width: 2 }, connectgaps: false };
+  });
+  $("#" + el).innerHTML = "";
+  plot(el, traces, "");
+}
+
+function plot(el, traces, unit, extra = {}) {
+  const node = document.getElementById(el); if (!node) return;
+  traces = traces.filter(Boolean);
+  if (!traces.length) { node.innerHTML = `<div class="spin">Geen sensoren voor deze grafiek.</div>`; return; }
+  const ink2 = css("--ink-2"), grid = css("--grid"), axis = css("--axis");
+  const layout = {
+    margin: { l: 48, r: 12, t: 8, b: 36 }, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+    font: { family: "system-ui, -apple-system, Segoe UI, sans-serif", size: 12, color: ink2 },
+    hovermode: "x unified", showlegend: traces.length > 1, legend: { orientation: "h", y: 1.12, x: 0 },
+    xaxis: { gridcolor: grid, linecolor: axis, zeroline: false, type: traces[0].type === "bar" ? "date" : "date" },
+    yaxis: { gridcolor: grid, linecolor: axis, zeroline: false, title: { text: unit, standoff: 6 }, ...(extra.yaxis || {}) },
+    ...extra,
+  };
+  layout.yaxis = { gridcolor: grid, linecolor: axis, zeroline: false, title: { text: unit, standoff: 6 }, ...(extra.yaxis || {}) };
+  if (typeof Plotly === "undefined") { node.textContent = "Grafiekbibliotheek niet geladen."; return; }
+  Plotly.react(node, traces, layout, { displaylogo: false, responsive: true, modeBarButtonsToRemove: ["lasso2d", "select2d"] });
+}
+
+// ---------- routing ----------
+async function route() {
+  const h = location.hash || "#/";
+  try {
+    if (h.startsWith("#/i/")) await renderDetail(decodeURIComponent(h.slice(4)));
+    else await renderOverview();
+  } catch (err) {
+    if (err instanceof AuthError) return;
+    $("#app").innerHTML = `<div class="card err">Fout: ${esc(err.message)}</div>`;
+  }
+}
+window.addEventListener("hashchange", route);
+
+async function start() {
+  if (!session()) { showLogin(); return; }
+  try { state.config = await (await api("/installations")).json(); } catch (err) { if (err instanceof AuthError) return; state.config = {}; }
+  route();
+}
+start();

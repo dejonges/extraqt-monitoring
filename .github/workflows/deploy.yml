@@ -1,0 +1,88 @@
+name: Uitrollen (proxy + dashboard)
+
+# 1. Rolt de Cloudflare Worker-proxy uit (houdt de InfluxDB-token geheim).
+# 2. Publiceert de map site/ op GitHub Pages, met het adres van de proxy in config.js.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: deploy
+  cancel-in-progress: true
+
+jobs:
+  proxy:
+    runs-on: ubuntu-latest
+    outputs:
+      url: ${{ steps.url.outputs.url }}
+    steps:
+      - name: Controleer secrets
+        env:
+          A: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          B: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          C: ${{ secrets.INFLUX_URL }}
+          D: ${{ secrets.INFLUX_ORG }}
+          E: ${{ secrets.INFLUX_BUCKET }}
+          F: ${{ secrets.INFLUX_TOKEN }}
+          G: ${{ secrets.DASHBOARD_PASSWORD }}
+        run: |
+          miss=""
+          [ -z "$A" ] && miss="$miss CLOUDFLARE_API_TOKEN"; [ -z "$B" ] && miss="$miss CLOUDFLARE_ACCOUNT_ID"
+          [ -z "$C" ] && miss="$miss INFLUX_URL"; [ -z "$D" ] && miss="$miss INFLUX_ORG"; [ -z "$E" ] && miss="$miss INFLUX_BUCKET"
+          [ -z "$F" ] && miss="$miss INFLUX_TOKEN"; [ -z "$G" ] && miss="$miss DASHBOARD_PASSWORD"
+          if [ -n "$miss" ]; then echo "::error::Ontbrekende secrets:$miss"; exit 1; fi
+      - uses: actions/checkout@v4
+      - id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: "4.158.0"
+          workingDirectory: worker
+          command: deploy
+          secrets: |
+            INFLUX_URL
+            INFLUX_ORG
+            INFLUX_BUCKET
+            INFLUX_TOKEN
+            DASHBOARD_PASSWORD
+            INSTALLATIONS
+        env:
+          INFLUX_URL: ${{ secrets.INFLUX_URL }}
+          INFLUX_ORG: ${{ secrets.INFLUX_ORG }}
+          INFLUX_BUCKET: ${{ secrets.INFLUX_BUCKET }}
+          INFLUX_TOKEN: ${{ secrets.INFLUX_TOKEN }}
+          DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
+          INSTALLATIONS: ${{ secrets.INSTALLATIONS || '{}' }}
+      - id: url
+        env:
+          U: ${{ steps.deploy.outputs.deployment-url }}
+          OUT: ${{ steps.deploy.outputs.command-output }}
+        run: |
+          if [ -z "$U" ]; then U=$(printf '%s' "$OUT" | grep -oE 'https://[a-z0-9.-]+\.workers\.dev' | head -1); fi
+          echo "Proxy: $U"
+          echo "url=$U" >> "$GITHUB_OUTPUT"
+          curl -fsS "$U/health"
+
+  pages:
+    needs: proxy
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Proxy-adres in config.js
+        run: echo "window.EXTRAQT_PROXY = \"${{ needs.proxy.outputs.url }}\";" > site/config.js
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4
