@@ -741,7 +741,7 @@ async function renderAnalyses(inst, P, S) {
   ].filter(Boolean), "kWh", { barmode: "group", bargap: 0.3, bargroupgap: 0.06, xaxis: { type: "category" }, yaxis: { rangemode: "tozero" }, margin: { l: 56, r: 12, t: 24, b: 36 }, legend: { orientation: "h", y: 1.18, x: 0, font: { size: 11 } } });
   const both = keysCur.map((k, i) => i).filter((i) => prev[i]);
   const tot = (idx, f) => idx.reduce((a, i) => a + f(i), 0);
-  const missing = keysCur.filter((k, i) => !prev[i]).map((k) => label(shift(monthly ? k + "-01" : k, 1)).replace(/^1 /, ""));
+  const missing = keysCur.filter((k, i) => !prev[i]).map((k) => label(shift(monthly ? k + "-01" : k, 1)));
   const first = [...D.keys()].sort()[0];
   $("#aDemandNote").textContent = (both.length
     ? `Op dezelfde kalenderdagen: ${fmt(tot(both, (i) => cur[i]), 0)} kWh tegenover ${fmt(tot(both, (i) => prev[i].sum), 0)} kWh het jaar ervoor (${fmt((tot(both, (i) => cur[i]) / tot(both, (i) => prev[i].sum) - 1) * 100, 0)} %, niet gecorrigeerd voor het weer).`
