@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.8.1 (2026-12-04)";
+const VERSION = "v0.9 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -448,14 +448,16 @@ async function renderDetail(m) {
       <div class="card"><h3>SPF per dag</h3><div class="chart" id="cSpf"></div></div>
     </div>
     <h2 style="margin:8px 0 12px">Analyses</h2>
+    <div class="card" style="margin-bottom:16px"><div class="row" style="justify-content:space-between"><h3 style="margin:0">Warmtevraag per maand: werkelijk tegenover verwacht</h3>
+      <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="aClimate" checked style="padding:0"> Automatische klimaatcorrectie</label></div>
+      <div class="chart tall" id="aDemand"></div><div class="tiles" id="aDemandTiles" style="margin:8px 0 0"></div><div class="note" id="aDemandNote"></div></div>
     <div class="grid2" id="anaGrid">
       <div class="card"><h3>Stooklijn: aanvoer tegenover buitentemperatuur</h3><div class="chart" id="aCurve"></div><div class="note" id="aCurveNote"></div></div>
       <div class="card"><h3>Vermogen tegenover buitentemperatuur (per dag)</h3><p id="aSigHead" style="margin:0 0 6px"></p><div class="chart tall" id="aSig"></div><div class="note" id="aSigNote"></div></div>
       <div class="card"><h3>Starts per dag tegenover buitentemperatuur</h3><p id="aSbtHead" style="margin:0 0 6px"></p><div class="chart" id="aSbt"></div><div class="note">Een sterke toename van het aantal starts bij zachter weer wijst meestal op een stooklijn of hysteresis die nog niet ideaal is ingesteld.</div></div>
       <div class="card"><h3>Compressorstarts per dag</h3><div class="chart" id="aStarts"></div><div class="note">Geteld als overgang van uit naar aan (warmte &gt; ${RULES.runKw} kW), op minuutdata.</div></div>
       <div class="card"><h3>Draaiuren per dag</h3><div class="chart" id="aRun"></div></div>
-      <div class="card"><h3 id="aDemandTitle">Warmtevraag</h3><div class="chart" id="aDemand"></div><div class="note" id="aDemandNote"></div></div>
-      <div class="card"><h3>ΔT bron en afgifte tijdens werking (K)</h3><div class="chart" id="aDt"></div><div class="note" id="aDtNote"></div></div>
+            <div class="card"><h3>ΔT bron en afgifte tijdens werking (K)</h3><div class="chart" id="aDt"></div><div class="note" id="aDtNote"></div></div>
     </div>
     <div class="card" style="margin-bottom:16px"><h3>Alarmen in deze periode</h3><div id="dAlarms" class="tablewrap muted">Laden…</div></div>
     <div class="card" style="margin-bottom:16px"><h3>Sensor bekijken</h3>
@@ -830,53 +832,80 @@ async function renderAnalyses(inst, P, S) {
   const days = [...D.values()].filter((o) => o.d >= dayFrom && o.d <= dayTo && o.heat != null);
   renderDesignLoad(inst, D);
   renderStartsVsOut(sr, D);
-  const monthly = P.ms > 62 * 86400e3 || (P.k === "custom" && customRange.to - customRange.from > 62 * 86400e3);
-  const keyOf = (d) => (monthly ? d.slice(0, 7) : d);
+  renderDemandCompare(D, dayTo, P.ms > 365 * 86400e3 || (P.k === "custom" && customRange.to - customRange.from > 365 * 86400e3) ? dayFrom : null);
+}
+
+// ---------- warmtevraag per maand: werkelijk tegenover verwacht ----------
+// Verwacht = dezelfde kalenderdagen in het vorige jaar met data (bij voorkeur het jaar ervoor),
+// optioneel gecorrigeerd voor het weer met graaddagen (basis 16,5 °C) op de gemeten buitentemperatuur.
+const HDD_BASE = 16.5;
+function renderDemandCompare(D, dayTo, dayFrom) {
+  const box = $("#aClimate"); if (!box) return;
+  let climate = true; try { climate = localStorage.getItem("xq.climate") !== "0"; } catch {}
+  box.checked = climate;
+  box.onchange = () => { try { localStorage.setItem("xq.climate", box.checked ? "1" : "0"); } catch {} renderDemandCompare(D, dayTo, dayFrom); };
+  const addM = (m, n) => new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7) - 1 + n, 1)).toISOString().slice(0, 7);
+  const endM = dayTo.slice(0, 7);
+  let startM = addM(endM, -11);
+  if (dayFrom && dayFrom.slice(0, 7) < startM) startM = dayFrom.slice(0, 7);
+  const months = []; for (let m = startM; m <= endM; m = addM(m, 1)) months.push(m);
   const shift = (d, n) => String(+d.slice(0, 4) - n) + d.slice(4);
-  const daysIn = (k) => (monthly ? new Date(+k.slice(0, 4), +k.slice(5, 7), 0).getDate() : 1);
-  // per groep (dag of maand): de dagen met data in deze periode
-  const groups = new Map();
-  for (const o of days) { const k = keyOf(o.d); (groups.get(k) || groups.set(k, []).get(k)).push(o); }
-  const keysCur = [...groups.keys()].sort();
-  // vergelijkbaar jaar n terug: enkel dezelfde kalenderdagen, en enkel als ≥ 80 % daarvan data heeft
-  const sameDays = (k, n) => {
-    const list = groups.get(k); let sum = 0, found = 0;
-    for (const o of list) { const p = D.get(shift(o.d, n)); if (p && p.heat != null) { sum += p.heat; found++; } }
-    return found >= 0.8 * list.length ? { sum: sum * (list.length / found), found } : null;
-  };
-  const cur = keysCur.map((k) => groups.get(k).reduce((a, o) => a + o.heat, 0));
-  const prev = keysCur.map((k) => sameDays(k, 1));
-  const prev2 = keysCur.map((k) => sameDays(k, 2));
-  const avgAll = keysCur.map((k, i) => {
-    const vals = [cur[i]]; for (let n = 1; n <= 6; n++) { const v = sameDays(k, n); if (v) vals.push(v.sum); }
-    return vals.length > 1 ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+  const hdd = (t) => Math.max(0, HDD_BASE - t);
+  const dim = (m) => new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7), 0)).getUTCDate();
+  const R = months.map((m) => {
+    const list = [];
+    for (let i = 1; i <= dim(m); i++) { const d = `${m}-${String(i).padStart(2, "0")}`; if (d > dayTo) break; const o = D.get(d); if (o && o.heat != null) list.push(o); }
+    const r = { m, n: list.length, days: dim(m), act: list.length ? list.reduce((a, o) => a + o.heat, 0) : null, exp: null, ref: null, f: null };
+    if (!list.length) return r;
+    for (let n = 1; n <= 6 && r.exp == null; n++) {
+      const pairs = list.map((o) => [o, D.get(shift(o.d, n))]).filter(([, p]) => p && p.heat != null);
+      if (pairs.length < 0.8 * list.length) continue;
+      const scale = list.length / pairs.length;
+      let exp = pairs.reduce((a, [, p]) => a + p.heat, 0) * scale;
+      // graaddagen enkel op dagen waar beide jaren een buitentemperatuur hebben
+      const tp = pairs.filter(([o, p]) => o.out != null && p.out != null);
+      if (tp.length >= 0.8 * pairs.length) {
+        const hc = tp.reduce((a, [o]) => a + hdd(o.out), 0), hp = tp.reduce((a, [, p]) => a + hdd(p.out), 0);
+        // zinvol vanaf gemiddeld 2 graaddagen per dag; begrensd om rare zomermaanden te vermijden
+        if (hp >= 2 * tp.length) r.f = Math.min(2, Math.max(0.5, hc / hp));
+      }
+      if (climate && r.f != null) exp *= r.f;
+      r.exp = exp; r.ref = +m.slice(0, 4) - n;
+    }
+    return r;
   });
-  const cover = keysCur.map((k) => groups.get(k).length / daysIn(k));
-  const label = (k) => (monthly ? new Date(k.slice(0, 7) + "-15").toLocaleDateString("nl-BE", { month: "short", year: "numeric" }) : new Date(k).toLocaleDateString("nl-BE", { day: "numeric", month: "short" }));
-  const xs = keysCur.map(label);
-  const pct = keysCur.map((k, i) => (prev[i] && prev[i].sum > 0 ? (cur[i] / prev[i].sum - 1) * 100 : null));
-  const coverTxt = keysCur.map((k, i) => (monthly ? `${groups.get(k).length} van ${daysIn(k)} dagen met data` : ""));
-  $("#aDemandTitle").textContent = monthly ? "Warmtevraag per maand (kWh)" : "Warmtevraag per dag (kWh)";
-  const W = 0.27, idx = keysCur.map((k, i) => i);
-  const hasPrev2 = prev2.some(Boolean);
+  const lbl = (m) => new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7) - 1, 15)).toLocaleDateString("nl-BE", { month: "short", year: "2-digit", timeZone: "UTC" });
+  const idx = R.map((r, i) => i);
+  const pct = R.map((r) => (r.act != null && r.exp > 0 ? (r.act / r.exp - 1) * 100 : null));
+  const blue = css("--s1");
+  const info = R.map((r) => [
+    r.n < r.days ? `${r.n} van ${r.days} dagen met data` : "volledige maand",
+    r.ref ? `verwacht o.b.v. ${r.ref}` + (climate ? (r.f != null ? `, klimaatfactor ${fmt(r.f, 2)}` : ", zonder klimaatcorrectie (te warm of geen buitentemp.)") : "") : "geen vergelijkbaar jaar",
+  ].join("<br>"));
   plot("aDemand", [
-    hasPrev2 && { x: idx.map((i) => i - 2 * W), y: prev2.map((p) => (p ? p.sum : null)), width: W * 0.92, name: "2 jaar ervoor", type: "bar", marker: { color: css("--grid"), line: { color: css("--ink-2"), width: 1.5 } }, hovertemplate: "%{y:,.0f} kWh<extra>2 jaar ervoor</extra>" },
-    { x: idx.map((i) => i - W), y: prev.map((p) => (p ? p.sum : null)), width: W * 0.92, name: "Jaar ervoor (zelfde dagen)", type: "bar", marker: { color: css("--s1") + "40", line: { color: css("--s1"), width: 1.5 } }, hovertemplate: "%{y:,.0f} kWh<extra>Jaar ervoor</extra>" },
-    { x: idx, y: cur, width: W * 0.92, name: "Deze periode", type: "bar", marker: { color: cover.map((c) => (c < 0.8 ? css("--s1") + "88" : css("--s1"))) },
-      text: pct.map((p) => (p == null ? "" : `${p >= 0 ? "+" : "−"}${Math.abs(p).toFixed(0)} %`)), textposition: "outside", textfont: { color: css("--ink") }, cliponaxis: false,
-      customdata: coverTxt, hovertemplate: "%{y:,.0f} kWh<br>%{customdata}<extra>Deze periode</extra>" },
-    { x: idx, y: avgAll, name: "Gemiddelde alle jaren", type: "scatter", mode: "markers", marker: { color: css("--s2"), size: 30, symbol: "line-ew", line: { color: css("--s2"), width: 3 } }, hovertemplate: "%{y:,.0f} kWh<extra>Gemiddelde</extra>" },
-  ].filter(Boolean), "kWh", { barmode: "overlay", hovermode: "closest", xaxis: { type: "linear", tickvals: idx, ticktext: xs, range: [-0.5 - (hasPrev2 ? 2 * W : W), keysCur.length - 0.5] }, yaxis: { rangemode: "tozero" }, margin: { l: 56, r: 12, t: 24, b: 36 }, legend: { orientation: "h", y: 1.18, x: 0, font: { size: 11 } } });
-  const both = keysCur.map((k, i) => i).filter((i) => prev[i]);
-  const tot = (idx, f) => idx.reduce((a, i) => a + f(i), 0);
-  const missing = keysCur.filter((k, i) => !prev[i]).map((k) => label(shift(monthly ? k + "-01" : k, 1)));
+    { x: idx.map((i) => i + 0.13), y: R.map((r) => r.exp), width: 0.5, name: climate ? "Verwacht (klimaatgecorrigeerd)" : "Verwacht", type: "bar",
+      marker: { color: blue + "40", line: { color: blue + "88", width: 1 } }, customdata: info, hovertemplate: "%{y:,.0f} kWh<br>%{customdata}<extra>Verwacht</extra>" },
+    { x: idx.map((i) => i - 0.07), y: R.map((r) => r.act), width: 0.5, name: "Werkelijk", type: "bar",
+      marker: { color: R.map((r) => (r.n < 0.8 * r.days ? blue + "99" : blue)) },
+      text: pct.map((p) => (p == null ? "" : `${p >= 0 ? "+" : "−"}${Math.abs(p).toFixed(0)} %`)), textposition: "outside", textfont: { size: 11, color: pct.map((p) => (p == null ? css("--ink-2") : p > 5 ? css("--critical") : p < -5 ? css("--good-ink") : css("--ink-2"))) }, cliponaxis: false,
+      customdata: info, hovertemplate: "%{y:,.0f} kWh<br>%{customdata}<extra>Werkelijk</extra>" },
+  ], "kWh", { barmode: "overlay", hovermode: "closest", bargap: 0,
+    xaxis: { type: "linear", tickvals: idx, ticktext: R.map((r) => lbl(r.m)), range: [-0.6, R.length - 0.4], showgrid: false },
+    yaxis: { rangemode: "tozero" }, margin: { l: 56, r: 12, t: 28, b: 36 }, legend: { orientation: "h", y: 1.14, x: 0, font: { size: 11 } } });
+  // tegels: enkel maanden waar beide bestaan
+  const both = R.filter((r) => r.act != null && r.exp != null);
+  const totA = both.reduce((a, r) => a + r.act, 0), totE = both.reduce((a, r) => a + r.exp, 0);
+  const allA = R.reduce((a, r) => a + (r.act || 0), 0);
+  const d = totE > 0 ? (totA / totE - 1) * 100 : null;
+  const col = d == null ? "" : d > 5 ? "color:var(--critical)" : d < -5 ? "color:var(--good-ink)" : "";
+  $("#aDemandTiles").innerHTML = `
+    <div class="tile"><div class="l">Warmtevraag ${lbl(R[0].m)} – ${lbl(R[R.length - 1].m)}</div><div class="v">${fmt(allA, 0)}<small>kWh</small></div><div class="d">${R.filter((r) => r.act != null).length} maanden met data</div></div>
+    <div class="tile"><div class="l">Verwacht (zelfde dagen)</div><div class="v">${both.length ? fmt(totE, 0) : "–"}<small>kWh</small></div><div class="d">werkelijk ${fmt(totA, 0)} kWh in ${both.length} maanden</div></div>
+    <div class="tile"><div class="l">Verschil t.o.v. verwacht</div><div class="v" style="${col}">${d == null ? "–" : `${d >= 0 ? "+" : "−"}${fmt(Math.abs(d), 0)} %`}</div><div class="d">${d == null ? "geen vergelijking" : d > 0 ? "meer verbruikt dan verwacht" : "minder verbruikt dan verwacht"}</div></div>`;
   const first = [...D.keys()].sort()[0];
-  $("#aDemandNote").textContent = (both.length
-    ? `Op dezelfde kalenderdagen: ${fmt(tot(both, (i) => cur[i]), 0)} kWh tegenover ${fmt(tot(both, (i) => prev[i].sum), 0)} kWh het jaar ervoor (${fmt((tot(both, (i) => cur[i]) / tot(both, (i) => prev[i].sum) - 1) * 100, 0)} %, niet gecorrigeerd voor het weer).`
-    : "Nog geen vergelijkbare data van het jaar ervoor.")
-    + (missing.length ? ` Onvoldoende data in: ${missing.join(", ")}.` : "")
-    + (cover.some((c) => c < 0.8) ? " Lichtere balk = onvolledige maand." : "")
-    + ` Historiek vanaf ${first || "–"}.`;
+  $("#aDemandNote").textContent = `Verwacht = warmte op dezelfde kalenderdagen in het jaar ervoor (of het eerstvolgende oudere jaar met minstens 80 % data). `
+    + (climate ? `Met klimaatcorrectie wordt dat geschaald met de verhouding van de graaddagen (basis ${fmt(HDD_BASE, 1)} °C, gemeten buitenvoeler), enkel in maanden met gemiddeld ≥ 2 graaddagen per dag en begrensd tussen ×0,5 en ×2. ` : "Zonder klimaatcorrectie: rechtstreekse vergelijking. ")
+    + `Rood = meer dan 5 % boven verwacht, groen = meer dan 5 % eronder. Lichtere balk = onvolledige maand. Historiek vanaf ${first || "–"}.`;
 }
 
 // ---------- buitentemperatuur van een weerdienst (Open-Meteo, gratis, zonder sleutel) ----------
