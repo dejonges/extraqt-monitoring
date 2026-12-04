@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.7 (2026-12-04)";
+const VERSION = "v0.7.1 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -29,7 +29,7 @@ const PROFILES = {
       srcIn: ["TRP"], srcOut: ["TIP"], sup: ["TIC"], ret: ["TRC"], out: ["T_exterior_medida"],
       superheat: ["Superheat"], evapT: ["EvapTemp", "Evaporation_Temperature"], condT: ["CondTemp", "Condensation_Temperature"],
       srcP: ["PCP", "Brine_circuit_press"], prodP: ["PCC", "Prod_circuit_press"], rpm: ["Compressor_RPM", "Speed"],
-      starts: ["Starts_counter"], dhw: ["DHW_temp", "TAC"], setp: ["TSet_Calef_1", "Tset_In"],
+      starts: ["Starts_counter"], dhw: ["DHW_temp"], setp: ["TSet_Calef_1", "Tset_In"],
     },
     alarmRe: "^(Al_|Alarma_|Alarm_Staus_|Apagado_Seguridad)",
   },
@@ -612,7 +612,7 @@ function drawSchema(inst) {
     : [txt(450, 112, running ? "Warmtepomp · in werking" : "Warmtepomp · stand-by", "ttl"),
        txt(450, 138, `Elektrisch ${elec == null ? "–" : fmt(elec) + " kW"}`, "lbl"),
        txt(450, 160, `COP ${cop == null ? "–" : fmt(cop, 1)}`, "big"),
-       txt(450, 184, [v("rpm") != null ? `compressor ${fmt(v("rpm"), 0)}` : "", v("superheat") != null ? `oververhitting ${fmt(v("superheat"))} K` : ""].filter(Boolean).join(" · "), "lbl")];
+       txt(450, 184, [v("rpm") != null ? (M.rpm === "Compressor_RPM" ? `compressor ${fmt(v("rpm"), 0)} rpm` : `compressortrap ${fmt(v("rpm"), 0)}`) : "", v("superheat") != null ? `oververhitting ${fmt(v("superheat"))} K` : ""].filter(Boolean).join(" · "), "lbl")];
   const svg = `<svg viewBox="0 0 900 300" role="img" aria-label="Processchema met actuele waarden">
     <!-- meer -->
     <rect x="10" y="60" width="150" height="180" rx="14" class="lake"/>
