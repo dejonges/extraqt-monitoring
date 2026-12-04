@@ -111,3 +111,29 @@ details summary { cursor: pointer; color: var(--ink-2); margin: 8px 0; }
   .grid2 { grid-template-columns: 1fr; }
   .tile .v { font-size: 20px; }
 }
+
+/* processchema */
+.schema svg { width: 100%; height: auto; display: block; max-height: 340px; }
+.schema text { font: 13px system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink-2); }
+.schema .ttl { font-weight: 650; fill: var(--ink); font-size: 14px; }
+.schema .num { font-weight: 650; fill: var(--ink); font-size: 16px; font-variant-numeric: tabular-nums; }
+.schema .big { font-weight: 700; fill: var(--ink); font-size: 22px; }
+.schema .lbl { font-size: 12px; }
+.schema .alm { fill: var(--critical); font-weight: 650; font-size: 12px; }
+.schema .sv.bad .num { fill: var(--critical); }
+.schema .lake { fill: color-mix(in srgb, var(--s1) 14%, var(--surface)); stroke: var(--s1); stroke-width: 1.5; }
+.schema .wave { fill: none; stroke: var(--s1); stroke-width: 1.5; opacity: 0.6; }
+.schema .hp { fill: var(--surface); stroke: var(--axis); stroke-width: 2; }
+.schema .hp.on { stroke: var(--good); }
+.schema .hp.alarm { stroke: var(--critical); stroke-width: 3; }
+.schema .house { fill: color-mix(in srgb, var(--s2) 8%, var(--surface)); stroke: var(--axis); stroke-width: 1.5; stroke-linejoin: round; }
+.schema .pipe { fill: none; stroke-width: 8; stroke-linecap: round; }
+.schema .pipe-flow { fill: none; stroke-width: 2; stroke-linecap: round; stroke: var(--surface); stroke-dasharray: 2 12; opacity: 0; }
+.schema .pipe-flow.flow { opacity: 0.9; animation: flow 1.2s linear infinite; }
+.schema .warm-src { stroke: var(--s3); }
+.schema .cold-src { stroke: var(--s1); }
+.schema .hot { stroke: var(--s8); }
+.schema .ret { stroke: var(--s2); }
+.schema .pipe-flow.warm-src, .schema .pipe-flow.cold-src, .schema .pipe-flow.hot, .schema .pipe-flow.ret { stroke: var(--surface); }
+@keyframes flow { to { stroke-dashoffset: -14; } }
+@media (prefers-reduced-motion: reduce) { .schema .pipe-flow.flow { animation: none; } }

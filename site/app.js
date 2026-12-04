@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.6.1 (2026-12-04)";
+const VERSION = "v0.7 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -436,6 +436,7 @@ async function renderDetail(m) {
     </div>
     <div class="tiles" id="dTiles"><div class="spin">Berekenen…</div></div>
     <div class="card" style="margin-bottom:16px"><h3>Meldingen</h3><ul class="issues" id="dIssues"></ul></div>
+    ${inst.type ? `<div class="card" style="margin-bottom:16px"><div class="row" style="justify-content:space-between"><h3>Processchema (actueel)</h3><span class="note" id="schemaTime"></span></div><div id="schema" class="schema"></div></div>` : ""}
     <div class="grid2">
       <div class="card"><h3>Vermogen (kW)</h3><div class="chart" id="cPower"></div></div>
       <div class="card"><h3>COP (warmte ÷ elektrisch)</h3><div class="chart" id="cCop"></div></div>
@@ -507,6 +508,8 @@ async function renderDetail(m) {
     document.querySelectorAll(".grid2").forEach((g) => (g.hidden = true));
     return;
   }
+
+  drawSchema(inst);
 
   // reeksen ophalen
   const M = inst.map;
@@ -583,6 +586,70 @@ async function renderDetail(m) {
   ], "kWh", { barmode: "group", bargap: 0.25, bargroupgap: 0.08 });
   plot("cSpf", [{ x: days, y: days.map((d) => (D.get(d).elec > 1 ? D.get(d).heat / D.get(d).elec : null)), name: "SPF", type: "scatter", mode: "lines+markers",
     line: { color: css("--s1"), width: 2 }, marker: { size: 8 }, hovertemplate: "%{y:.2f}" }], "", { showlegend: false, yaxis: { rangemode: "tozero" } });
+}
+
+// ---------- processchema ----------
+function drawSchema(inst) {
+  const el = $("#schema"); if (!el) return;
+  const L = inst.latest, M = inst.map;
+  const v = (k) => (M[k] && L[M[k]] && isFinite(L[M[k]].v) ? L[M[k]].v : null);
+  const raw = (id) => (L[id] && isFinite(L[id].v) ? L[id].v : null);
+  const T = (k) => (v(k) == null ? "–" : `${fmt(v(k))} °C`);
+  const heat = v("heat"), elec = v("elec"), evap = v("evap");
+  const running = (heat ?? evap ?? 0) > RULES.runKw;
+  const cop = v("cop") ?? (heat != null && elec > 0.3 ? heat / elec : null);
+  const dtSrc = v("srcIn") != null && v("srcOut") != null ? v("srcIn") - v("srcOut") : null;
+  const dtSup = v("sup") != null && v("ret") != null ? v("sup") - v("ret") : null;
+  const act = activeAlarms(inst);
+  const srcOnly = inst.type === "bms";
+  const brineLow = v("srcOut") != null && v("srcOut") < RULES.brineMinC;
+  const flow = running ? "flow" : "";
+  const txt = (x, y, t, cls = "", anchor = "middle") => `<text x="${x}" y="${y}" class="${cls}" text-anchor="${anchor}">${esc(t)}</text>`;
+  const val = (x, y, label, value, cls = "") => `<g class="sv ${cls}">${txt(x, y, label, "lbl")}${txt(x, y + 20, value, "num")}</g>`;
+  const pipe = (d, cls) => `<path d="${d}" class="pipe ${cls}"/><path d="${d}" class="pipe-flow ${cls} ${flow}"/>`;
+  const hpLines = srcOnly
+    ? [txt(450, 132, "Warmtepomp", "ttl"), txt(450, 156, "niet gekoppeld", "lbl")]
+    : [txt(450, 112, running ? "Warmtepomp · in werking" : "Warmtepomp · stand-by", "ttl"),
+       txt(450, 138, `Elektrisch ${elec == null ? "–" : fmt(elec) + " kW"}`, "lbl"),
+       txt(450, 160, `COP ${cop == null ? "–" : fmt(cop, 1)}`, "big"),
+       txt(450, 184, [v("rpm") != null ? `compressor ${fmt(v("rpm"), 0)}` : "", v("superheat") != null ? `oververhitting ${fmt(v("superheat"))} K` : ""].filter(Boolean).join(" · "), "lbl")];
+  const svg = `<svg viewBox="0 0 900 300" role="img" aria-label="Processchema met actuele waarden">
+    <!-- meer -->
+    <rect x="10" y="60" width="150" height="180" rx="14" class="lake"/>
+    <path d="M25 205 q15 -10 30 0 t30 0 t30 0 t30 0" class="wave"/><path d="M25 222 q15 -10 30 0 t30 0 t30 0 t30 0" class="wave"/>
+    ${txt(85, 92, "Meer", "ttl")}
+    ${txt(85, 112, "gesloten bron", "lbl")}
+    ${v("lakeIn") != null && inst.type !== "bms" ? txt(85, 150, `wisselaar ${T("lakeIn")}`, "lbl") : ""}
+    ${v("srcFlow") != null ? val(85, 140, "Debiet", `${fmt(v("srcFlow"))}`) : ""}
+    <!-- bronkring -->
+    ${pipe("M160 100 H330", "warm-src")}
+    ${pipe("M330 200 H160", "cold-src")}
+    ${val(245, 70, "Terug uit bron", T("srcIn"))}
+    ${val(245, 228, "Naar bron", T("srcOut"), brineLow ? "bad" : "")}
+    ${txt(245, 156, dtSrc == null ? "" : `ΔT ${fmt(dtSrc)} K`, "lbl")}
+    ${evap != null ? txt(245, 138, `Bron ${fmt(evap)} kW`, "num") : ""}
+    ${v("srcP") != null ? txt(245, 175, `druk ${fmt(v("srcP"))} bar`, "lbl") : ""}
+    <!-- warmtepomp -->
+    <rect x="330" y="70" width="240" height="160" rx="14" class="hp ${running ? "on" : ""} ${act.length ? "alarm" : ""}"/>
+    ${hpLines.join("")}
+    ${act.length ? txt(450, 214, `Alarm: ${act.slice(0, 2).join(", ")}${act.length > 2 ? "…" : ""}`, "alm") : ""}
+    <!-- afgifte -->
+    ${pipe("M570 100 H740", "hot")}
+    ${pipe("M740 200 H570", "ret")}
+    ${val(655, 70, "Aanvoer", T("sup"))}
+    ${val(655, 228, "Retour", T("ret"))}
+    ${heat != null ? txt(655, 138, `Warmte ${fmt(heat)} kW`, "num") : ""}
+    ${txt(655, 156, dtSup == null ? "" : `ΔT ${fmt(dtSup)} K`, "lbl")}
+    ${v("prodP") != null ? txt(655, 175, `druk ${fmt(v("prodP"))} bar`, "lbl") : ""}
+    <!-- gebouw -->
+    <path d="M740 120 L815 62 L890 120 V240 H740 Z" class="house"/>
+    ${txt(815, 140, "Gebouw", "ttl")}
+    ${v("setp") != null ? txt(815, 162, `setpoint ${T("setp")}`, "lbl") : ""}
+    ${v("dhw") != null && v("dhw") > -50 ? txt(815, 184, `warm water ${T("dhw")}`, "lbl") : ""}
+    ${txt(815, 278, `buiten ${T("out")}`, "lbl")}
+  </svg>`;
+  el.innerHTML = svg;
+  const t = $("#schemaTime"); if (t) t.textContent = `waarden van ${fmtTime(inst.lastTime)} (${ago(inst.lastTime)})`;
 }
 
 // ---------- analyses ----------
