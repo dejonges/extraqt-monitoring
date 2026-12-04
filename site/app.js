@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.7.1 (2026-12-04)";
+const VERSION = "v0.8 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -425,6 +425,8 @@ async function renderDetail(m) {
           <input id="mName" placeholder="Naam" value="${esc(cfg.name || "")}">
           <input id="mLoc" placeholder="Locatie (gemeente)" value="${esc(cfg.location || "")}">
           <input id="mCoords" placeholder="Coördinaten lat, lon (optioneel)" value="${esc(cfg.coords || "")}">
+          <input id="mNom" placeholder="Nominaal WP-vermogen kW" value="${esc(cfg.nominal || "")}" style="width:190px">
+          <input id="mBackup" placeholder="Bijverwarming (bv. gasketel 40 kW)" value="${esc(cfg.backup || "")}" style="min-width:220px">
           <input id="mNote" placeholder="Opmerking" value="${esc(cfg.note || "")}" style="min-width:220px">
           <label class="muted"><input type="checkbox" id="mHidden" ${cfg.hidden ? "checked" : ""}> verbergen in lijst</label>
           <button class="primary" type="submit">Bewaren</button><span id="mMsg" class="muted"></span>
@@ -448,7 +450,8 @@ async function renderDetail(m) {
     <h2 style="margin:8px 0 12px">Analyses</h2>
     <div class="grid2" id="anaGrid">
       <div class="card"><h3>Stooklijn: aanvoer tegenover buitentemperatuur</h3><div class="chart" id="aCurve"></div><div class="note" id="aCurveNote"></div></div>
-      <div class="card"><h3>Warmtevraag tegenover buitentemperatuur (per dag)</h3><div class="chart" id="aSig"></div><div class="note" id="aSigNote"></div></div>
+      <div class="card"><h3>Vermogen tegenover buitentemperatuur (per dag)</h3><p id="aSigHead" style="margin:0 0 6px"></p><div class="chart tall" id="aSig"></div><div class="note" id="aSigNote"></div></div>
+      <div class="card"><h3>Starts per dag tegenover buitentemperatuur</h3><p id="aSbtHead" style="margin:0 0 6px"></p><div class="chart" id="aSbt"></div><div class="note">Een sterke toename van het aantal starts bij zachter weer wijst meestal op een stooklijn of hysteresis die nog niet ideaal is ingesteld.</div></div>
       <div class="card"><h3>Compressorstarts per dag</h3><div class="chart" id="aStarts"></div><div class="note">Geteld als overgang van uit naar aan (warmte &gt; ${RULES.runKw} kW), op minuutdata.</div></div>
       <div class="card"><h3>Draaiuren per dag</h3><div class="chart" id="aRun"></div></div>
       <div class="card"><h3 id="aDemandTitle">Warmtevraag</h3><div class="chart" id="aDemand"></div><div class="note" id="aDemandNote"></div></div>
@@ -465,7 +468,7 @@ async function renderDetail(m) {
   $("#editMeta").addEventListener("click", (e) => { e.preventDefault(); $("#metaForm").hidden = !$("#metaForm").hidden; });
   $("#metaForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const body = { name: $("#mName").value.trim(), location: $("#mLoc").value.trim(), coords: $("#mCoords").value.trim(), note: $("#mNote").value.trim(), hidden: $("#mHidden").checked };
+    const body = { name: $("#mName").value.trim(), location: $("#mLoc").value.trim(), coords: $("#mCoords").value.trim(), nominal: $("#mNom").value.trim(), backup: $("#mBackup").value.trim(), note: $("#mNote").value.trim(), hidden: $("#mHidden").checked };
     try {
       await api("/installations/" + encodeURIComponent(m), { method: "PUT", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
       state.config[m] = { ...(state.config[m] || {}), ...body };
@@ -588,6 +591,68 @@ async function renderDetail(m) {
     line: { color: css("--s1"), width: 2 }, marker: { size: 8 }, hovertemplate: "%{y:.2f}" }], "", { showlegend: false, yaxis: { rangemode: "tozero" } });
 }
 
+// ---------- ontwerpvermogen en starts tegenover buitentemperatuur ----------
+function renderDesignLoad(inst, D) {
+  const cfg = state.config[inst.m] || {};
+  const nominal = parseFloat(String(cfg.nominal || "").replace(",", "."));
+  const all = [...D.values()].filter((o) => o.heat != null && o.out != null).sort((a, b) => (a.d < b.d ? -1 : 1));
+  // volle dagen: geen dag aan de rand van een meetonderbreking
+  const has = new Set(all.map((o) => o.d));
+  const nb = (d, n) => { const t = new Date(d + "T12:00:00Z"); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); };
+  const full = all.filter((o) => has.has(nb(o.d, -1)) && has.has(nb(o.d, 1)));
+  const heating = full.filter((o) => o.out < 15);
+  const kw = (o) => o.heat / 24;
+  const fit = linfit(heating.map((o) => o.out), heating.map(kw));
+  const p8 = fit ? fit.a - 8 * fit.b : null;
+  const x0 = fit && fit.b < 0 ? Math.min(20, -fit.a / fit.b) : 20;
+  const traces = [
+    { x: full.map((o) => o.out), y: full.map((o) => o.runKw ?? null), text: full.map((o) => o.d), name: "Gemiddeld vermogen tijdens draaien", type: "scatter", mode: "markers", marker: { color: css("--s2"), size: 8, symbol: "diamond", opacity: 0.8 }, hovertemplate: "%{text}<br>%{x:.1f} °C → %{y:.1f} kW tijdens draaien<extra></extra>" },
+    { x: full.map((o) => o.out), y: full.map(kw), text: full.map((o) => o.d), name: "Dag (gemiddeld vermogen)", type: "scatter", mode: "markers", marker: { color: css("--s6"), size: 9, line: { color: css("--surface"), width: 1 } }, hovertemplate: "%{text}<br>%{x:.1f} °C → %{y:.1f} kW gemiddeld<extra></extra>" },
+    fit && fit.b < 0 && { x: [-10, x0], y: [fit.a - 10 * fit.b, fit.a + x0 * fit.b], name: "Rechte door de punten", type: "scatter", mode: "lines", line: { color: css("--ink-2"), width: 2, dash: "dash" }, hoverinfo: "skip" },
+    p8 != null && fit.b < 0 && { x: [-8], y: [p8], name: "Ontwerp −8 °C", type: "scatter", mode: "markers+text", text: [`${fmt(p8)} kW`], textposition: "top right", textfont: { color: css("--ink") }, marker: { size: 11, color: css("--surface"), line: { color: css("--ink"), width: 2 } }, showlegend: false, hovertemplate: "−8 °C → %{y:.1f} kW<extra></extra>" },
+    isFinite(nominal) && { x: [-10, 20], y: [nominal, nominal], name: `Nominaal WP ${fmt(nominal, 0)} kW`, type: "scatter", mode: "lines", line: { color: css("--s8"), width: 1.5, dash: "dot" }, hoverinfo: "skip" },
+  ];
+  plot("aSig", traces, "kW", {
+    hovermode: "closest", xaxis: { type: "linear", range: [-10, 20], dtick: 2, ticksuffix: " °C", title: { text: "gemiddelde buitentemperatuur van de dag" } }, yaxis: { rangemode: "tozero" },
+    shapes: [{ type: "line", x0: -8, x1: -8, yref: "paper", y0: 0, y1: 1, line: { color: css("--ink-2"), width: 1, dash: "dot" } }],
+    annotations: [{ x: -8, yref: "paper", y: 1, text: "−8 °C", showarrow: false, xanchor: "left", yanchor: "top", font: { size: 11, color: css("--ink-2") } }],
+  });
+  const head = $("#aSigHead"); const note = $("#aSigNote");
+  if (!fit || fit.b >= 0 || heating.length < 5) {
+    head.innerHTML = `Nog te weinig volle stookdagen (${heating.length}) om het ontwerpvermogen te bepalen.`;
+    note.textContent = "";
+    return;
+  }
+  // draait de WP op koude dagen vrijwel continu? dan haalt hij mogelijk de vraag niet
+  const cold = full.filter((o) => o.out < 3 && o.runKw);
+  const duty = cold.length ? cold.reduce((a, o) => a + kw(o) / o.runKw, 0) / cold.length : null;
+  const sat = duty != null && duty > 0.9;
+  head.innerHTML = `Per graad kouder vraagt het gebouw <b>${fmt(-fit.b, 2)} kW</b> extra. Doorgetrokken naar −8 °C is dat <b>${fmt(p8)} kW</b> gemiddeld`
+    + (isFinite(nominal) ? `, tegenover <b>${fmt(nominal, 0)} kW</b> nominaal vermogen van de warmtepomp (${fmt((p8 / nominal) * 100, 0)} %)` : "")
+    + `. Gebaseerd op <b>${heating.length}</b> volle dagen onder 15 °C (R² ${fmt(fit.r2, 2)}).`;
+  note.textContent = "Elke groene stip is een volle dag: geleverde warmte van de warmtepomp gedeeld door 24 uur; de oranje ruiten tonen het gemiddelde vermogen in de uren dat hij draaide. "
+    + "De rechte is berekend op dagen onder 15 °C en doorgetrokken tot −10 °C. "
+    + (sat ? `Op dagen onder 3 °C draait de warmtepomp gemiddeld ${fmt(duty * 100, 0)} % van de tijd: hij zit aan zijn limiet, dus de werkelijke vraag kan hoger liggen (bijverwarming?). ` : "")
+    + (cfg.backup ? `Bijverwarming: ${cfg.backup}. Die warmte wordt hier niet gemeten, dus op koude dagen ligt de echte vraag hoger. ` : "Bij een bijkomende warmtebron (bv. gasketel) telt enkel de warmtepomp mee; vul die in via Naam wijzigen. ")
+    + (isFinite(nominal) ? "" : "Vul het nominaal vermogen in via Naam wijzigen om te vergelijken.");
+}
+
+function renderStartsVsOut(sr, D) {
+  if (!sr) { plot("aSbt", [], ""); return; }
+  const pts = sr.starts.map((o) => ({ d: o.d, st: o.v, out: D.get(o.d)?.out })).filter((o) => o.out != null);
+  const fit = linfit(pts.map((o) => o.out), pts.map((o) => o.st));
+  const xs = pts.map((o) => o.out);
+  const xr = xs.length ? [Math.min(...xs), Math.max(...xs)] : [0, 1];
+  plot("aSbt", [
+    { x: xs, y: pts.map((o) => o.st), text: pts.map((o) => o.d), name: "Dag", type: "scatter", mode: "markers", marker: { color: css("--s1"), size: 9, opacity: 0.75 }, hovertemplate: "%{text}<br>%{x:.1f} °C → %{y:.0f} starts<extra></extra>" },
+    fit && { x: xr, y: xr.map((x) => fit.a + fit.b * x), name: "Trend", type: "scatter", mode: "lines", line: { color: css("--ink-2"), width: 2, dash: "dash" }, hoverinfo: "skip" },
+  ], "starts/dag", { hovermode: "closest", showlegend: false, xaxis: { type: "linear", ticksuffix: " °C", title: { text: "gemiddelde buitentemperatuur van de dag" } }, yaxis: { rangemode: "tozero" } });
+  const tot = pts.reduce((a, o) => a + o.st, 0);
+  $("#aSbtHead").innerHTML = pts.length < 5 ? `Te weinig dagen (${pts.length}); kies 30 d of langer.`
+    : `Gemiddeld <b>${fmt(tot / pts.length, 1)}</b> starts per dag over ${pts.length} dagen`
+      + (fit ? `; ${fit.b >= 0 ? "+" : "−"}${fmt(Math.abs(fit.b), 1)} starts per graad warmer (R² ${fmt(fit.r2, 2)}).` : ".");
+}
+
 // ---------- processchema ----------
 function drawSchema(inst) {
   const el = $("#schema"); if (!el) return;
@@ -672,9 +737,12 @@ async function loadDailyHistory(inst) {
   if (inst.daily) return inst.daily;
   const ids = ["heat", "elec", "out"].map((k) => inst.map[k]).filter(Boolean);
   const q = (loc) => `${loc ? TZ_IMPORT : ""}${BASE(inst.m, "start: -6y")} |> filter(fn: (r) => ${orEq("SensorID", ids)}) |> aggregateWindow(every: 1d, fn: mean, createEmpty: false${loc ? ", " + LOC : ""}) |> keep(columns: ["_time", "_value", "SensorID"])`;
-  let rows;
-  try { rows = await flux(q(true)); } catch (e) { if (e instanceof AuthError) throw e; rows = await flux(q(false)); }
+  const qRun = (loc) => `${loc ? TZ_IMPORT : ""}${BASE(inst.m, "start: -6y")} |> filter(fn: (r) => r.SensorID == ${fluxStr(inst.map.heat)}) |> filter(fn: (r) => r._value > ${RULES.runKw}) |> aggregateWindow(every: 1d, fn: mean, createEmpty: false${loc ? ", " + LOC : ""}) |> keep(columns: ["_time", "_value"])`;
+  let rows, runRows = [];
+  try { [rows, runRows] = await Promise.all([flux(q(true)), inst.map.heat ? flux(qRun(true)) : []]); }
+  catch (e) { if (e instanceof AuthError) throw e; [rows, runRows] = await Promise.all([flux(q(false)), inst.map.heat ? flux(qRun(false)) : []]); }
   const D = new Map();
+  for (const r of runRows) { const d = brusselsDay(r._time); const o = D.get(d) || { d }; o.runKw = parseFloat(r._value); D.set(d, o); }
   for (const r of rows) {
     const d = brusselsDay(r._time);
     const o = D.get(d) || { d };
@@ -754,23 +822,11 @@ async function renderAnalyses(inst, P, S) {
   } else { plot("aStarts", [], ""); plot("aRun", [], ""); }
 
   // 4 + 5. warmtevraag (daghistoriek)
-  if (!M.heat) { plot("aSig", [], ""); plot("aDemand", [], ""); return; }
+  if (!M.heat) { plot("aSig", [], ""); plot("aSbt", [], ""); plot("aDemand", [], ""); return; }
   const D = await loadDailyHistory(inst);
   const days = [...D.values()].filter((o) => o.d >= dayFrom && o.d <= dayTo && o.heat != null);
-  const sig = days.filter((o) => o.out != null);
-  const fit = linfit(sig.map((o) => o.out), sig.map((o) => o.heat));
-  const xr = sig.length ? [Math.min(...sig.map((o) => o.out)), Math.max(...sig.map((o) => o.out))] : [0, 1];
-  plot("aSig", [
-    { x: sig.map((o) => o.out), y: sig.map((o) => o.heat), text: sig.map((o) => o.d), name: "Dagen", type: "scatter", mode: "markers", marker: { color: css("--s1"), size: 8, opacity: 0.7 }, hovertemplate: "%{text}: %{x:.1f} °C → %{y:.0f} kWh" },
-    fit && { x: xr, y: xr.map((x) => fit.a + fit.b * x), name: "Trend", type: "scatter", mode: "lines", line: { color: css("--ink-2"), width: 2, dash: "dash" }, hoverinfo: "skip" },
-  ], "kWh/dag", { hovermode: "closest", showlegend: false, xaxis: { type: "linear", title: { text: "Buiten daggemiddelde °C" } } });
-  {
-    const bal = fit && fit.b < 0 ? -fit.a / fit.b : null;
-    const good = fit && fit.b < 0 && fit.r2 >= 0.5;
-    $("#aSigNote").textContent = good
-      ? `≈ ${fmt(-fit.b, 1)} kWh extra per graad kouder${bal > 0 && bal < 30 ? ` · warmtevraag valt weg rond ${fmt(bal)} °C` : ""} · R² ${fmt(fit.r2, 2)} · ${sig.length} dagen · enkel warmte van de WP (geen back-up).`
-      : `${sig.length} dagen; nog geen duidelijk verband (R² ${fit ? fmt(fit.r2, 2) : "–"}). Kies 90 d of 1 jaar voor een betrouwbare trend.`;
-  }
+  renderDesignLoad(inst, D);
+  renderStartsVsOut(sr, D);
   const monthly = P.ms > 62 * 86400e3 || (P.k === "custom" && customRange.to - customRange.from > 62 * 86400e3);
   const keyOf = (d) => (monthly ? d.slice(0, 7) : d);
   const shift = (d, n) => String(+d.slice(0, 4) - n) + d.slice(4);
@@ -798,14 +854,16 @@ async function renderAnalyses(inst, P, S) {
   const pct = keysCur.map((k, i) => (prev[i] && prev[i].sum > 0 ? (cur[i] / prev[i].sum - 1) * 100 : null));
   const coverTxt = keysCur.map((k, i) => (monthly ? `${groups.get(k).length} van ${daysIn(k)} dagen met data` : ""));
   $("#aDemandTitle").textContent = monthly ? "Warmtevraag per maand (kWh)" : "Warmtevraag per dag (kWh)";
+  const W = 0.27, idx = keysCur.map((k, i) => i);
+  const hasPrev2 = prev2.some(Boolean);
   plot("aDemand", [
-    { x: xs, y: cur, name: "Deze periode", type: "bar", marker: { color: cover.map((c) => (c < 0.8 ? css("--s1") + "88" : css("--s1"))) },
+    hasPrev2 && { x: idx.map((i) => i - 2 * W), y: prev2.map((p) => (p ? p.sum : null)), width: W * 0.92, name: "2 jaar ervoor", type: "bar", marker: { color: css("--grid"), line: { color: css("--ink-2"), width: 1.5 } }, hovertemplate: "%{y:,.0f} kWh<extra>2 jaar ervoor</extra>" },
+    { x: idx.map((i) => i - W), y: prev.map((p) => (p ? p.sum : null)), width: W * 0.92, name: "Jaar ervoor (zelfde dagen)", type: "bar", marker: { color: css("--s1") + "40", line: { color: css("--s1"), width: 1.5 } }, hovertemplate: "%{y:,.0f} kWh<extra>Jaar ervoor</extra>" },
+    { x: idx, y: cur, width: W * 0.92, name: "Deze periode", type: "bar", marker: { color: cover.map((c) => (c < 0.8 ? css("--s1") + "88" : css("--s1"))) },
       text: pct.map((p) => (p == null ? "" : `${p >= 0 ? "+" : "−"}${Math.abs(p).toFixed(0)} %`)), textposition: "outside", textfont: { color: css("--ink") }, cliponaxis: false,
       customdata: coverTxt, hovertemplate: "%{y:,.0f} kWh<br>%{customdata}<extra>Deze periode</extra>" },
-    { x: xs, y: prev.map((p) => (p ? p.sum : null)), name: "Jaar ervoor (zelfde dagen)", type: "bar", marker: { color: css("--s1") + "40", line: { color: css("--s1"), width: 1.5 } }, hovertemplate: "%{y:,.0f} kWh<extra>Jaar ervoor</extra>" },
-    prev2.some(Boolean) && { x: xs, y: prev2.map((p) => (p ? p.sum : null)), name: "2 jaar ervoor", type: "bar", marker: { color: css("--grid"), line: { color: css("--ink-2"), width: 1.5 } }, hovertemplate: "%{y:,.0f} kWh<extra>2 jaar ervoor</extra>" },
-    { x: xs, y: avgAll, name: "Gemiddelde alle jaren", type: "scatter", mode: "markers", marker: { color: css("--s2"), size: 34, symbol: "line-ew", line: { color: css("--s2"), width: 3 } }, hovertemplate: "%{y:,.0f} kWh<extra>Gemiddelde</extra>" },
-  ].filter(Boolean), "kWh", { barmode: "group", bargap: 0.3, bargroupgap: 0.06, xaxis: { type: "category" }, yaxis: { rangemode: "tozero" }, margin: { l: 56, r: 12, t: 24, b: 36 }, legend: { orientation: "h", y: 1.18, x: 0, font: { size: 11 } } });
+    { x: idx, y: avgAll, name: "Gemiddelde alle jaren", type: "scatter", mode: "markers", marker: { color: css("--s2"), size: 30, symbol: "line-ew", line: { color: css("--s2"), width: 3 } }, hovertemplate: "%{y:,.0f} kWh<extra>Gemiddelde</extra>" },
+  ].filter(Boolean), "kWh", { barmode: "overlay", hovermode: "closest", xaxis: { type: "linear", tickvals: idx, ticktext: xs, range: [-0.5 - (hasPrev2 ? 2 * W : W), keysCur.length - 0.5] }, yaxis: { rangemode: "tozero" }, margin: { l: 56, r: 12, t: 24, b: 36 }, legend: { orientation: "h", y: 1.18, x: 0, font: { size: 11 } } });
   const both = keysCur.map((k, i) => i).filter((i) => prev[i]);
   const tot = (idx, f) => idx.reduce((a, i) => a + f(i), 0);
   const missing = keysCur.filter((k, i) => !prev[i]).map((k) => label(shift(monthly ? k + "-01" : k, 1)));
