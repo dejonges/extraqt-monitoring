@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.4 (2026-12-04)";
+const VERSION = "v0.5 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -29,7 +29,7 @@ const PROFILES = {
       srcIn: ["TRP"], srcOut: ["TIP"], sup: ["TIC"], ret: ["TRC"], out: ["T_exterior_medida"],
       superheat: ["Superheat"], evapT: ["EvapTemp", "Evaporation_Temperature"], condT: ["CondTemp", "Condensation_Temperature"],
       srcP: ["PCP", "Brine_circuit_press"], prodP: ["PCC", "Prod_circuit_press"], rpm: ["Compressor_RPM", "Speed"],
-      starts: ["Starts_counter"], dhw: ["DHW_temp", "TAC"],
+      starts: ["Starts_counter"], dhw: ["DHW_temp", "TAC"], setp: ["TSet_Calef_1", "Tset_In"],
     },
     alarmRe: "^(Al_|Alarma_|Alarm_Staus_|Apagado_Seguridad)",
   },
@@ -444,6 +444,15 @@ async function renderDetail(m) {
       <div class="card"><h3>Energie per dag (kWh)</h3><div class="chart" id="cDay"></div></div>
       <div class="card"><h3>SPF per dag</h3><div class="chart" id="cSpf"></div></div>
     </div>
+    <h2 style="margin:8px 0 12px">Analyses</h2>
+    <div class="grid2" id="anaGrid">
+      <div class="card"><h3>Stooklijn: aanvoer tegenover buitentemperatuur</h3><div class="chart" id="aCurve"></div><div class="note" id="aCurveNote"></div></div>
+      <div class="card"><h3>Warmtevraag tegenover buitentemperatuur (per dag)</h3><div class="chart" id="aSig"></div><div class="note" id="aSigNote"></div></div>
+      <div class="card"><h3>Compressorstarts per dag</h3><div class="chart" id="aStarts"></div><div class="note">Geteld als overgang van uit naar aan (warmte &gt; ${RULES.runKw} kW), op minuutdata.</div></div>
+      <div class="card"><h3>Draaiuren per dag</h3><div class="chart" id="aRun"></div></div>
+      <div class="card"><h3 id="aDemandTitle">Warmtevraag</h3><div class="chart" id="aDemand"></div><div class="note" id="aDemandNote"></div></div>
+      <div class="card"><h3>ΔT bron en afgifte tijdens werking (K)</h3><div class="chart" id="aDt"></div><div class="note" id="aDtNote"></div></div>
+    </div>
     <div class="card" style="margin-bottom:16px"><h3>Alarmen in deze periode</h3><div id="dAlarms" class="tablewrap muted">Laden…</div></div>
     <div class="card" style="margin-bottom:16px"><h3>Sensor bekijken</h3>
       <div class="row"><select id="sensSel" multiple size="1" style="min-width:260px"></select><button id="sensGo">Toon</button>
@@ -555,6 +564,7 @@ async function renderDetail(m) {
     { shapes: [{ type: "line", xref: "paper", x0: 0, x1: 1, y0: RULES.brineMinC, y1: RULES.brineMinC, line: { color: css("--critical"), width: 1, dash: "dot" } }] });
   plot("cSup", [line("sup", "--s2"), line("ret", "--s5"), line("out", "--s6")], "°C");
   addWeather(cfg, P, S, line).catch((err) => setWeatherNote("Weerdienst niet beschikbaar: " + err.message));
+  renderAnalyses(inst, P, S).catch((err) => { if (!(err instanceof AuthError)) $("#aCurveNote").textContent = "Fout bij analyses: " + err.message; });
   if (S.heat && S.elec) {
     const y = S.heat.y.map((h, i) => { const el = S.elec.y[i]; return h != null && el != null && el > 0.3 && h > RULES.runKw ? h / el : null; });
     plot("cCop", [{ x: S.heat.x, y, name: "COP", type: "scatter", mode: "lines", line: { color: css("--s1"), width: 2 }, connectgaps: false, hovertemplate: "%{y:.2f}" }], "",
@@ -573,6 +583,149 @@ async function renderDetail(m) {
   ], "kWh", { barmode: "group", bargap: 0.25, bargroupgap: 0.08 });
   plot("cSpf", [{ x: days, y: days.map((d) => (D.get(d).elec > 1 ? D.get(d).heat / D.get(d).elec : null)), name: "SPF", type: "scatter", mode: "lines+markers",
     line: { color: css("--s1"), width: 2 }, marker: { size: 8 }, hovertemplate: "%{y:.2f}" }], "", { showlegend: false, yaxis: { rangemode: "tozero" } });
+}
+
+// ---------- analyses ----------
+function linfit(xs, ys) {
+  const n = xs.length; if (n < 3) return null;
+  const mx = xs.reduce((a, b) => a + b, 0) / n, my = ys.reduce((a, b) => a + b, 0) / n;
+  let sxy = 0, sxx = 0, syy = 0;
+  for (let i = 0; i < n; i++) { sxy += (xs[i] - mx) * (ys[i] - my); sxx += (xs[i] - mx) ** 2; syy += (ys[i] - my) ** 2; }
+  if (!sxx) return null;
+  const b = sxy / sxx, a = my - b * mx;
+  return { a, b, r2: syy ? (sxy * sxy) / (sxx * syy) : 0 };
+}
+
+const TZ_IMPORT = 'import "timezone"\n';
+const LOC = 'location: timezone.location(name: "Europe/Brussels")';
+const brusselsDay = (iso) => new Date(Date.parse(iso) - 1).toLocaleDateString("sv-SE", { timeZone: "Europe/Brussels" });
+
+// daggemiddelden over de hele historiek (warmte, elektriciteit, buiten), eenmaal per installatie
+async function loadDailyHistory(inst) {
+  if (inst.daily) return inst.daily;
+  const ids = ["heat", "elec", "out"].map((k) => inst.map[k]).filter(Boolean);
+  const q = (loc) => `${loc ? TZ_IMPORT : ""}${BASE(inst.m, "start: -6y")} |> filter(fn: (r) => ${orEq("SensorID", ids)}) |> aggregateWindow(every: 1d, fn: mean, createEmpty: false${loc ? ", " + LOC : ""}) |> keep(columns: ["_time", "_value", "SensorID"])`;
+  let rows;
+  try { rows = await flux(q(true)); } catch (e) { if (e instanceof AuthError) throw e; rows = await flux(q(false)); }
+  const D = new Map();
+  for (const r of rows) {
+    const d = brusselsDay(r._time);
+    const o = D.get(d) || { d };
+    const v = parseFloat(r._value);
+    if (r.SensorID === inst.map.heat) o.heat = v * 24; else if (r.SensorID === inst.map.elec) o.elec = v * 24; else if (r.SensorID === inst.map.out) o.out = v;
+    D.set(d, o);
+  }
+  inst.daily = D;
+  return D;
+}
+
+// starts en draaiuren per dag uit minuutdata (op de server berekend)
+async function loadStartsRun(inst, P) {
+  const id = inst.map.heat; if (!id) return null;
+  const on = `${BASE(inst.m, P.range)} |> filter(fn: (r) => r.SensorID == ${fluxStr(id)}) |> map(fn: (r) => ({r with _value: if r._value > ${RULES.runKw} then 1.0 else 0.0}))`;
+  const mk = (loc) => [
+    `${loc ? TZ_IMPORT : ""}${on} |> difference(nonNegative: true) |> aggregateWindow(every: 1d, fn: sum, createEmpty: false${loc ? ", " + LOC : ""}) |> keep(columns: ["_time", "_value"])`,
+    `${loc ? TZ_IMPORT : ""}${on} |> aggregateWindow(every: 1d, fn: mean, createEmpty: false${loc ? ", " + LOC : ""}) |> keep(columns: ["_time", "_value"])`,
+  ];
+  let res;
+  try { res = await Promise.all(mk(true).map(flux)); } catch (e) { if (e instanceof AuthError) throw e; res = await Promise.all(mk(false).map(flux)); }
+  const [st, rn] = res;
+  return {
+    starts: st.map((r) => ({ d: brusselsDay(r._time), v: parseFloat(r._value) || 0 })),
+    run: rn.map((r) => ({ d: brusselsDay(r._time), v: (parseFloat(r._value) || 0) * 24 })),
+  };
+}
+
+async function renderAnalyses(inst, P, S) {
+  const M = inst.map;
+  const period = P.k === "custom" ? customRange : { from: Date.now() - P.ms, to: Date.now() };
+  const dayFrom = new Date(period.from).toLocaleDateString("sv-SE", { timeZone: "Europe/Brussels" });
+  const dayTo = new Date(period.to).toLocaleDateString("sv-SE", { timeZone: "Europe/Brussels" });
+
+  // 6. ΔT bron en afgifte (uit de reeksen die al geladen zijn)
+  if (S.heat) {
+    const runIdx = S.heat.y.map((h) => h != null && h > RULES.runKw);
+    const dtTrace = (a, b, name, color) => {
+      if (!S[a] || !S[b]) return null;
+      const y = S[a].y.map((v, i) => (runIdx[i] && v != null && S[b].y[i] != null ? v - S[b].y[i] : null));
+      return { x: S[a].x, y, name, type: "scatter", mode: "lines", line: { color: css(color), width: 2 }, connectgaps: false, hovertemplate: "%{y:.1f} K" };
+    };
+    const tSrc = dtTrace("srcIn", "srcOut", "ΔT bron (terug − naar bron)", "--s3");
+    const tSup = dtTrace("sup", "ret", "ΔT afgifte (aanvoer − retour)", "--s2");
+    plot("aDt", [tSrc, tSup], "K");
+    const avg = (t) => { if (!t) return null; const a = t.y.filter((v) => v != null); return a.length ? a.reduce((x, y) => x + y, 0) / a.length : null; };
+    $("#aDtNote").textContent = `Gemiddeld tijdens werking: bron ${fmt(avg(tSrc))} K, afgifte ${fmt(avg(tSup))} K.`;
+  } else plot("aDt", [], "");
+
+  // 1. stooklijn: uurgemiddelden tijdens werking
+  const keys = ["heat", "out", "sup", "setp"].filter((k) => M[k]);
+  if (M.heat && M.out && M.sup) {
+    const every = P.ms > 120 * 86400e3 ? "3h" : "1h";
+    const rows = await flux(`${BASE(inst.m, P.range)} |> filter(fn: (r) => ${orEq("SensorID", keys.map((k) => M[k]))}) |> aggregateWindow(every: ${every}, fn: mean, createEmpty: false) |> keep(columns: ["_time", "_value", "SensorID"])`);
+    const H = new Map();
+    for (const r of rows) { const k = keys.find((kk) => M[kk] === r.SensorID); const o = H.get(r._time) || {}; o[k] = parseFloat(r._value); H.set(r._time, o); }
+    const pts = [...H.values()].filter((o) => o.heat > RULES.runKw && o.out != null && o.sup != null);
+    const fit = linfit(pts.map((o) => o.out), pts.map((o) => o.sup));
+    const xs = pts.map((o) => o.out);
+    const xr = xs.length ? [Math.min(...xs), Math.max(...xs)] : [0, 1];
+    const traces = [
+      { x: xs, y: pts.map((o) => o.sup), name: `Aanvoer gemeten (${every})`, type: "scatter", mode: "markers", marker: { color: css("--s2"), size: 6, opacity: 0.55 }, hovertemplate: "buiten %{x:.1f} °C → %{y:.1f} °C" },
+      M.setp && { x: pts.filter((o) => o.setp != null).map((o) => o.out), y: pts.filter((o) => o.setp != null).map((o) => o.setp), name: "Setpoint regeling", type: "scatter", mode: "markers", marker: { color: css("--s7"), size: 6, opacity: 0.55 }, hovertemplate: "buiten %{x:.1f} °C → %{y:.1f} °C" },
+      fit && { x: xr, y: xr.map((x) => fit.a + fit.b * x), name: "Trend gemeten", type: "scatter", mode: "lines", line: { color: css("--ink-2"), width: 2, dash: "dash" }, hoverinfo: "skip" },
+    ];
+    plot("aCurve", traces, "Aanvoer °C", { hovermode: "closest", xaxis: { type: "linear", title: { text: "Buiten °C" } } });
+    $("#aCurveNote").textContent = fit
+      ? `Trend: aanvoer ≈ ${fmt(fit.a)} ${fit.b < 0 ? "−" : "+"} ${fmt(Math.abs(fit.b), 2)} × buiten (°C) · bij −8 °C ${fmt(fit.a - 8 * fit.b)} °C, bij 15 °C ${fmt(fit.a + 15 * fit.b)} °C · R² ${fmt(fit.r2, 2)} · ${pts.length} punten tijdens werking`
+      : "Te weinig punten tijdens werking.";
+  } else plot("aCurve", [], "");
+
+  // 2 + 3. starts en draaiuren per dag
+  const sr = await loadStartsRun(inst, P);
+  if (sr) {
+    plot("aStarts", [{ x: sr.starts.map((o) => o.d), y: sr.starts.map((o) => o.v), name: "Starts", type: "bar", marker: { color: css("--s1") }, hovertemplate: "%{y:.0f} starts" }], "starts/dag", { showlegend: false, bargap: 0.25 });
+    plot("aRun", [{ x: sr.run.map((o) => o.d), y: sr.run.map((o) => o.v), name: "Draaiuren", type: "bar", marker: { color: css("--s3") }, hovertemplate: "%{y:.1f} u" }], "uur/dag", { showlegend: false, bargap: 0.25, yaxis: { range: [0, 24] } });
+  } else { plot("aStarts", [], ""); plot("aRun", [], ""); }
+
+  // 4 + 5. warmtevraag (daghistoriek)
+  if (!M.heat) { plot("aSig", [], ""); plot("aDemand", [], ""); return; }
+  const D = await loadDailyHistory(inst);
+  const days = [...D.values()].filter((o) => o.d >= dayFrom && o.d <= dayTo && o.heat != null);
+  const sig = days.filter((o) => o.out != null);
+  const fit = linfit(sig.map((o) => o.out), sig.map((o) => o.heat));
+  const xr = sig.length ? [Math.min(...sig.map((o) => o.out)), Math.max(...sig.map((o) => o.out))] : [0, 1];
+  plot("aSig", [
+    { x: sig.map((o) => o.out), y: sig.map((o) => o.heat), text: sig.map((o) => o.d), name: "Dagen", type: "scatter", mode: "markers", marker: { color: css("--s1"), size: 8, opacity: 0.7 }, hovertemplate: "%{text}: %{x:.1f} °C → %{y:.0f} kWh" },
+    fit && { x: xr, y: xr.map((x) => fit.a + fit.b * x), name: "Trend", type: "scatter", mode: "lines", line: { color: css("--ink-2"), width: 2, dash: "dash" }, hoverinfo: "skip" },
+  ], "kWh/dag", { hovermode: "closest", showlegend: false, xaxis: { type: "linear", title: { text: "Buiten daggemiddelde °C" } } });
+  $("#aSigNote").textContent = fit && fit.b < 0
+    ? `≈ ${fmt(-fit.b, 1)} kWh extra per graad kouder · warmtevraag valt weg rond ${fmt(-fit.a / fit.b)} °C · R² ${fmt(fit.r2, 2)} · enkel warmte van de WP (geen back-up).`
+    : `${sig.length} dagen; te weinig spreiding in buitentemperatuur voor een trend.`;
+
+  const monthly = P.ms > 62 * 86400e3 || (P.k === "custom" && customRange.to - customRange.from > 62 * 86400e3);
+  const keyOf = (d) => (monthly ? d.slice(0, 7) : d);
+  const shiftYear = (k, n) => String(+k.slice(0, 4) - n) + k.slice(4);
+  const agg = new Map();
+  for (const o of D.values()) { if (o.heat == null) continue; const k = keyOf(o.d); const a = agg.get(k) || { s: 0, n: 0 }; a.s += o.heat; a.n++; agg.set(k, a); }
+  const cur = [...new Set(days.map((o) => keyOf(o.d)))].sort();
+  const val = (k) => (agg.get(k) ? agg.get(k).s : null);
+  const prev = cur.map((k) => val(shiftYear(k, 1)));
+  const avgAll = cur.map((k) => {
+    const vals = []; for (let n = 1; n <= 6; n++) { const v = val(shiftYear(k, n)); if (v != null) vals.push(v); }
+    const v0 = val(k); if (v0 != null) vals.push(v0);
+    return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+  });
+  $("#aDemandTitle").textContent = monthly ? "Warmtevraag per maand (kWh)" : "Warmtevraag per dag (kWh)";
+  plot("aDemand", [
+    { x: cur, y: cur.map(val), name: "Deze periode", type: "bar", marker: { color: css("--s1") }, hovertemplate: "%{y:.0f} kWh" },
+    { x: cur, y: prev, name: "Jaar ervoor", type: "bar", marker: { color: css("--axis") }, hovertemplate: "%{y:.0f} kWh" },
+    { x: cur, y: avgAll, name: "Gemiddelde alle jaren", type: "scatter", mode: "markers", marker: { color: css("--s2"), size: 9, symbol: "diamond" }, hovertemplate: "%{y:.0f} kWh" },
+  ], "kWh", { barmode: "group", bargap: 0.25, bargroupgap: 0.08, xaxis: { type: "category" } });
+  const tot = (arr) => arr.reduce((a, b) => a + (b || 0), 0);
+  const both = cur.filter((k, i) => prev[i] != null);
+  const first = [...D.keys()].sort()[0];
+  $("#aDemandNote").textContent = (both.length
+    ? `Over ${both.length} ${monthly ? "maanden" : "dagen"} met data in beide jaren: ${fmt(tot(both.map(val)), 0)} kWh tegenover ${fmt(tot(both.map((k) => val(shiftYear(k, 1)))), 0)} kWh het jaar ervoor (niet gecorrigeerd voor het weer).`
+    : "Nog geen data van het jaar ervoor voor deze periode.") + ` Historiek vanaf ${first || "–"}.`;
 }
 
 // ---------- buitentemperatuur van een weerdienst (Open-Meteo, gratis, zonder sleutel) ----------
@@ -664,6 +817,7 @@ function plot(el, traces, unit, extra = {}) {
     ...extra,
   };
   layout.yaxis = { gridcolor: grid, linecolor: axis, zeroline: false, title: { text: unit, standoff: 6 }, ...(extra.yaxis || {}) };
+  layout.xaxis = { gridcolor: grid, linecolor: axis, zeroline: false, type: "date", ...(extra.xaxis || {}) };
   if (typeof Plotly === "undefined") { node.textContent = "Grafiekbibliotheek niet geladen."; return; }
   Plotly.react(node, traces, layout, { displaylogo: false, responsive: true, modeBarButtonsToRemove: ["lasso2d", "select2d"] });
 }
