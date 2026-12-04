@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.5.1 (2026-12-04)";
+const VERSION = "v0.6 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -706,29 +706,47 @@ async function renderAnalyses(inst, P, S) {
   }
   const monthly = P.ms > 62 * 86400e3 || (P.k === "custom" && customRange.to - customRange.from > 62 * 86400e3);
   const keyOf = (d) => (monthly ? d.slice(0, 7) : d);
-  const shiftYear = (k, n) => String(+k.slice(0, 4) - n) + k.slice(4);
-  const agg = new Map();
-  for (const o of D.values()) { if (o.heat == null) continue; const k = keyOf(o.d); const a = agg.get(k) || { s: 0, n: 0 }; a.s += o.heat; a.n++; agg.set(k, a); }
-  const cur = [...new Set(days.map((o) => keyOf(o.d)))].sort();
-  const val = (k) => (agg.get(k) ? agg.get(k).s : null);
-  const prev = cur.map((k) => val(shiftYear(k, 1)));
-  const avgAll = cur.map((k) => {
-    const vals = []; for (let n = 1; n <= 6; n++) { const v = val(shiftYear(k, n)); if (v != null) vals.push(v); }
-    const v0 = val(k); if (v0 != null) vals.push(v0);
-    return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+  const shift = (d, n) => String(+d.slice(0, 4) - n) + d.slice(4);
+  const daysIn = (k) => (monthly ? new Date(+k.slice(0, 4), +k.slice(5, 7), 0).getDate() : 1);
+  // per groep (dag of maand): de dagen met data in deze periode
+  const groups = new Map();
+  for (const o of days) { const k = keyOf(o.d); (groups.get(k) || groups.set(k, []).get(k)).push(o); }
+  const keysCur = [...groups.keys()].sort();
+  // vergelijkbaar jaar n terug: enkel dezelfde kalenderdagen, en enkel als ≥ 80 % daarvan data heeft
+  const sameDays = (k, n) => {
+    const list = groups.get(k); let sum = 0, found = 0;
+    for (const o of list) { const p = D.get(shift(o.d, n)); if (p && p.heat != null) { sum += p.heat; found++; } }
+    return found >= 0.8 * list.length ? { sum: sum * (list.length / found), found } : null;
+  };
+  const cur = keysCur.map((k) => groups.get(k).reduce((a, o) => a + o.heat, 0));
+  const prev = keysCur.map((k) => sameDays(k, 1));
+  const avgAll = keysCur.map((k, i) => {
+    const vals = [cur[i]]; for (let n = 1; n <= 6; n++) { const v = sameDays(k, n); if (v) vals.push(v.sum); }
+    return vals.length > 1 ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
   });
+  const cover = keysCur.map((k) => groups.get(k).length / daysIn(k));
+  const label = (k) => (monthly ? new Date(k + "-15").toLocaleDateString("nl-BE", { month: "short", year: "numeric" }) : new Date(k).toLocaleDateString("nl-BE", { day: "numeric", month: "short" }));
+  const xs = keysCur.map(label);
+  const pct = keysCur.map((k, i) => (prev[i] && prev[i].sum > 0 ? (cur[i] / prev[i].sum - 1) * 100 : null));
+  const coverTxt = keysCur.map((k, i) => (monthly ? `${groups.get(k).length} van ${daysIn(k)} dagen met data` : ""));
   $("#aDemandTitle").textContent = monthly ? "Warmtevraag per maand (kWh)" : "Warmtevraag per dag (kWh)";
   plot("aDemand", [
-    { x: cur, y: cur.map(val), name: "Deze periode", type: "bar", marker: { color: css("--s1") }, hovertemplate: "%{y:.0f} kWh" },
-    { x: cur, y: prev, name: "Jaar ervoor", type: "bar", marker: { color: css("--axis") }, hovertemplate: "%{y:.0f} kWh" },
-    { x: cur, y: avgAll, name: "Gemiddelde alle jaren", type: "scatter", mode: "markers", marker: { color: css("--s2"), size: 9, symbol: "diamond" }, hovertemplate: "%{y:.0f} kWh" },
-  ], "kWh", { barmode: "group", bargap: 0.25, bargroupgap: 0.08, xaxis: { type: "category" } });
-  const tot = (arr) => arr.reduce((a, b) => a + (b || 0), 0);
-  const both = cur.filter((k, i) => prev[i] != null);
+    { x: xs, y: cur, name: "Deze periode", type: "bar", marker: { color: cover.map((c) => (c < 0.8 ? css("--s1") + "88" : css("--s1"))) },
+      text: pct.map((p) => (p == null ? "" : `${p >= 0 ? "+" : "−"}${Math.abs(p).toFixed(0)} %`)), textposition: "outside", textfont: { color: css("--ink") }, cliponaxis: false,
+      customdata: coverTxt, hovertemplate: "%{y:,.0f} kWh<br>%{customdata}<extra>Deze periode</extra>" },
+    { x: xs, y: prev.map((p) => (p ? p.sum : null)), name: "Jaar ervoor (zelfde dagen)", type: "bar", marker: { color: css("--s1") + "40", line: { color: css("--s1"), width: 1.5 } }, hovertemplate: "%{y:,.0f} kWh<extra>Jaar ervoor</extra>" },
+    { x: xs, y: avgAll, name: "Gemiddelde alle jaren", type: "scatter", mode: "lines+markers", line: { color: css("--s2"), width: 2 }, marker: { color: css("--s2"), size: 9, line: { color: css("--surface") || "#fff", width: 2 } }, hovertemplate: "%{y:,.0f} kWh<extra>Gemiddelde</extra>" },
+  ], "kWh", { barmode: "group", bargap: 0.3, bargroupgap: 0.06, xaxis: { type: "category" }, yaxis: { rangemode: "tozero" }, margin: { l: 56, r: 12, t: 24, b: 36 } });
+  const both = keysCur.map((k, i) => i).filter((i) => prev[i]);
+  const tot = (idx, f) => idx.reduce((a, i) => a + f(i), 0);
+  const missing = keysCur.filter((k, i) => !prev[i]).map(label);
   const first = [...D.keys()].sort()[0];
   $("#aDemandNote").textContent = (both.length
-    ? `Over ${both.length} ${monthly ? "maanden" : "dagen"} met data in beide jaren: ${fmt(tot(both.map(val)), 0)} kWh tegenover ${fmt(tot(both.map((k) => val(shiftYear(k, 1)))), 0)} kWh het jaar ervoor (niet gecorrigeerd voor het weer).`
-    : "Nog geen data van het jaar ervoor voor deze periode.") + ` Historiek vanaf ${first || "–"}.`;
+    ? `Op dezelfde kalenderdagen: ${fmt(tot(both, (i) => cur[i]), 0)} kWh tegenover ${fmt(tot(both, (i) => prev[i].sum), 0)} kWh het jaar ervoor (${fmt((tot(both, (i) => cur[i]) / tot(both, (i) => prev[i].sum) - 1) * 100, 0)} %, niet gecorrigeerd voor het weer).`
+    : "Nog geen vergelijkbare data van het jaar ervoor.")
+    + (missing.length ? ` Geen data het jaar ervoor voor: ${missing.join(", ")}.` : "")
+    + (cover.some((c) => c < 0.8) ? " Lichtere balk = onvolledige maand." : "")
+    + ` Historiek vanaf ${first || "–"}.`;
 }
 
 // ---------- buitentemperatuur van een weerdienst (Open-Meteo, gratis, zonder sleutel) ----------
@@ -814,7 +832,7 @@ function plot(el, traces, unit, extra = {}) {
   const layout = {
     margin: { l: 48, r: 12, t: 8, b: 36 }, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
     font: { family: "system-ui, -apple-system, Segoe UI, sans-serif", size: 12, color: ink2 },
-    hovermode: "x unified", showlegend: traces.length > 1, legend: { orientation: "h", y: 1.12, x: 0 },
+    hovermode: "x unified", showlegend: traces.length > 1, barcornerradius: 4, separators: ",.", legend: { orientation: "h", y: 1.12, x: 0 },
     xaxis: { gridcolor: grid, linecolor: axis, zeroline: false, type: traces[0].type === "bar" ? "date" : "date" },
     yaxis: { gridcolor: grid, linecolor: axis, zeroline: false, title: { text: unit, standoff: 6 }, ...(extra.yaxis || {}) },
     ...extra,
