@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.8 (2026-12-04)";
+const VERSION = "v0.8.1 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -599,8 +599,10 @@ function renderDesignLoad(inst, D) {
   // volle dagen: geen dag aan de rand van een meetonderbreking
   const has = new Set(all.map((o) => o.d));
   const nb = (d, n) => { const t = new Date(d + "T12:00:00Z"); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); };
-  const full = all.filter((o) => has.has(nb(o.d, -1)) && has.has(nb(o.d, 1)));
+  // volle dagen waarop de warmtepomp ook effectief warmte leverde (dagen met WP uit of storing tellen niet mee)
+  const full = all.filter((o) => has.has(nb(o.d, -1)) && has.has(nb(o.d, 1)) && o.heat / 24 >= RULES.runKw);
   const heating = full.filter((o) => o.out < 15);
+  const offDays = all.length - full.length;
   const kw = (o) => o.heat / 24;
   const fit = linfit(heating.map((o) => o.out), heating.map(kw));
   const p8 = fit ? fit.a - 8 * fit.b : null;
@@ -629,12 +631,13 @@ function renderDesignLoad(inst, D) {
   const sat = duty != null && duty > 0.9;
   head.innerHTML = `Per graad kouder vraagt het gebouw <b>${fmt(-fit.b, 2)} kW</b> extra. Doorgetrokken naar −8 °C is dat <b>${fmt(p8)} kW</b> gemiddeld`
     + (isFinite(nominal) ? `, tegenover <b>${fmt(nominal, 0)} kW</b> nominaal vermogen van de warmtepomp (${fmt((p8 / nominal) * 100, 0)} %)` : "")
-    + `. Gebaseerd op <b>${heating.length}</b> volle dagen onder 15 °C (R² ${fmt(fit.r2, 2)}).`;
+    + `. Gebaseerd op <b>${heating.length}</b> volle dagen onder 15 °C (R² ${fmt(fit.r2, 2)}${fit.r2 < 0.5 ? ", zwak verband: interpreteer met voorzichtigheid" : ""}).`;
   note.textContent = "Elke groene stip is een volle dag: geleverde warmte van de warmtepomp gedeeld door 24 uur; de oranje ruiten tonen het gemiddelde vermogen in de uren dat hij draaide. "
     + "De rechte is berekend op dagen onder 15 °C en doorgetrokken tot −10 °C. "
     + (sat ? `Op dagen onder 3 °C draait de warmtepomp gemiddeld ${fmt(duty * 100, 0)} % van de tijd: hij zit aan zijn limiet, dus de werkelijke vraag kan hoger liggen (bijverwarming?). ` : "")
     + (cfg.backup ? `Bijverwarming: ${cfg.backup}. Die warmte wordt hier niet gemeten, dus op koude dagen ligt de echte vraag hoger. ` : "Bij een bijkomende warmtebron (bv. gasketel) telt enkel de warmtepomp mee; vul die in via Naam wijzigen. ")
-    + (isFinite(nominal) ? "" : "Vul het nominaal vermogen in via Naam wijzigen om te vergelijken.");
+    + (isFinite(nominal) ? "" : "Vul het nominaal vermogen in via Naam wijzigen om te vergelijken. ")
+    + (offDays ? `${offDays} dagen weggelaten (WP uit, storing of onvolledige meting).` : "");
 }
 
 function renderStartsVsOut(sr, D) {
