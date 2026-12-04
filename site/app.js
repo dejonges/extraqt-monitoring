@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.9 (2026-12-04)";
+const VERSION = "v0.9.1 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -454,7 +454,8 @@ async function renderDetail(m) {
     <div class="grid2" id="anaGrid">
       <div class="card"><h3>Stooklijn: aanvoer tegenover buitentemperatuur</h3><div class="chart" id="aCurve"></div><div class="note" id="aCurveNote"></div></div>
       <div class="card"><h3>Vermogen tegenover buitentemperatuur (per dag)</h3><p id="aSigHead" style="margin:0 0 6px"></p><div class="chart tall" id="aSig"></div><div class="note" id="aSigNote"></div></div>
-      <div class="card"><h3>Starts per dag tegenover buitentemperatuur</h3><p id="aSbtHead" style="margin:0 0 6px"></p><div class="chart" id="aSbt"></div><div class="note">Een sterke toename van het aantal starts bij zachter weer wijst meestal op een stooklijn of hysteresis die nog niet ideaal is ingesteld.</div></div>
+      <div class="card"><h3>Starts per dag tegenover buitentemperatuur</h3><p id="aSbtHead" style="margin:0 0 6px"></p><div class="chart" id="aSbt"></div><div class="note">Bij aan/uit-werking is het aantal starts het hoogst rond 50 % looptijd: daaronder geeft kouder weer méér starts, daarboven minder. Veel starts bij zacht weer wijzen op een te groot vermogen of een te krappe hysteresis.</div></div>
+      <div class="card"><h3>Draaitijd en pauze per cyclus tegenover buitentemperatuur</h3><p id="aCycHead" style="margin:0 0 6px"></p><div class="chart" id="aCyc"></div><div class="note">Per dag de mediaan van de draaitijd (compressor aan, warmte &gt; ${RULES.runKw} kW) en van de pauze tot de volgende start. Korte, vaste draaitijden met kortere pauzes bij kou wijzen op pendelen.</div></div>
       <div class="card"><h3>Compressorstarts per dag</h3><div class="chart" id="aStarts"></div><div class="note">Geteld als overgang van uit naar aan (warmte &gt; ${RULES.runKw} kW), op minuutdata.</div></div>
       <div class="card"><h3>Draaiuren per dag</h3><div class="chart" id="aRun"></div></div>
             <div class="card"><h3>ΔT bron en afgifte tijdens werking (K)</h3><div class="chart" id="aDt"></div><div class="note" id="aDtNote"></div></div>
@@ -658,6 +659,47 @@ function renderStartsVsOut(sr, D) {
       + (fit ? `; ${fit.b >= 0 ? "+" : "−"}${fmt(Math.abs(fit.b), 1)} starts per graad warmer (R² ${fmt(fit.r2, 2)}).` : ".");
 }
 
+// ---------- draai- en pauzetijden per cyclus ----------
+// Overgangen aan/uit worden op de server bepaald (enkel de wissels komen door), max. 92 dagen.
+async function loadCycles(inst, P) {
+  const id = inst.map.heat; if (!id) return null;
+  const long = P.k === "custom" ? customRange.to - customRange.from > 92 * 86400e3 : P.ms > 92 * 86400e3;
+  const range = long ? "start: -92d" : P.range;
+  const rows = await flux(`${BASE(inst.m, range)} |> filter(fn: (r) => r.SensorID == ${fluxStr(id)}) |> map(fn: (r) => ({r with _value: if r._value > ${RULES.runKw} then 1.0 else 0.0})) |> difference() |> filter(fn: (r) => r._value != 0.0) |> keep(columns: ["_time", "_value"])`);
+  const ev = rows.map((r) => ({ t: Date.parse(r._time), up: +r._value > 0 })).sort((a, b) => a.t - b.t);
+  const cyc = [];
+  for (let i = 0; i + 1 < ev.length; i++) {
+    const a = ev[i], b = ev[i + 1]; if (a.up === b.up) continue;
+    const min = (b.t - a.t) / 60000;
+    if (min > 24 * 60) continue; // stilstand van meer dan een dag (zomer, onderbreking) telt niet als pauze
+    cyc.push({ kind: a.up ? "run" : "off", min, d: brusselsDay(new Date(a.t + 1).toISOString()) });
+  }
+  return { cyc, long };
+}
+const median = (a) => { if (!a.length) return null; const s = a.slice().sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+
+function renderCycles(C, D) {
+  if (!C || !C.cyc.length) { plot("aCyc", [], ""); $("#aCycHead").textContent = C ? "Geen cycli gevonden in deze periode." : ""; return; }
+  const byDay = new Map();
+  for (const c of C.cyc) { const o = byDay.get(c.d) || byDay.set(c.d, { run: [], off: [] }).get(c.d); o[c.kind].push(c.min); }
+  const pts = [...byDay.entries()].map(([d, o]) => ({ d, out: D.get(d)?.out, run: median(o.run), off: median(o.off), n: o.run.length }))
+    .filter((p) => p.out != null && (p.run != null || p.off != null));
+  const series = (k, name, color) => {
+    const q = pts.filter((p) => p[k] != null), xs = q.map((p) => p.out), fit = linfit(xs, q.map((p) => p[k]));
+    const xr = xs.length ? [Math.min(...xs), Math.max(...xs)] : [0, 1];
+    return [
+      { x: xs, y: q.map((p) => p[k]), text: q.map((p) => `${p.d} · ${p.n} starts`), name, type: "scatter", mode: "markers", marker: { color: css(color), size: 8, opacity: 0.75 }, hovertemplate: `%{text}<br>%{x:.1f} °C → mediaan %{y:.0f} min<extra>${name}</extra>` },
+      fit && { x: xr, y: xr.map((x) => fit.a + fit.b * x), name: name + " trend", type: "scatter", mode: "lines", line: { color: css(color), width: 2, dash: "dash" }, hoverinfo: "skip", showlegend: false },
+    ];
+  };
+  plot("aCyc", [...series("run", "Draaitijd per cyclus", "--s3"), ...series("off", "Pauze tussen cycli", "--s2")].filter(Boolean), "minuten",
+    { hovermode: "closest", xaxis: { type: "linear", ticksuffix: " °C", title: { text: "gemiddelde buitentemperatuur van de dag" } }, yaxis: { rangemode: "tozero" }, legend: { orientation: "h", y: 1.12, x: 0, font: { size: 11 } } });
+  const runs = C.cyc.filter((c) => c.kind === "run").map((c) => c.min), offs = C.cyc.filter((c) => c.kind === "off").map((c) => c.min);
+  const tR = runs.reduce((a, b) => a + b, 0), tO = offs.reduce((a, b) => a + b, 0);
+  $("#aCycHead").innerHTML = `Mediaan draaitijd <b>${fmt(median(runs), 0)} min</b>, mediaan pauze <b>${fmt(median(offs), 0)} min</b> over ${runs.length} cycli`
+    + (tR + tO > 0 ? ` · looptijd ${fmt((tR / (tR + tO)) * 100, 0)} % van de tijd` : "") + (C.long ? " (laatste 92 dagen)." : ".");
+}
+
 // ---------- processchema ----------
 function drawSchema(inst) {
   const el = $("#schema"); if (!el) return;
@@ -827,11 +869,12 @@ async function renderAnalyses(inst, P, S) {
   } else { plot("aStarts", [], ""); plot("aRun", [], ""); }
 
   // 4 + 5. warmtevraag (daghistoriek)
-  if (!M.heat) { plot("aSig", [], ""); plot("aSbt", [], ""); plot("aDemand", [], ""); return; }
+  if (!M.heat) { plot("aSig", [], ""); plot("aSbt", [], ""); plot("aCyc", [], ""); plot("aDemand", [], ""); return; }
   const D = await loadDailyHistory(inst);
   const days = [...D.values()].filter((o) => o.d >= dayFrom && o.d <= dayTo && o.heat != null);
   renderDesignLoad(inst, D);
   renderStartsVsOut(sr, D);
+  try { renderCycles(await loadCycles(inst, P), D); } catch (e) { if (e instanceof AuthError) throw e; plot("aCyc", [], ""); $("#aCycHead").textContent = "Cycli konden niet geladen worden."; }
   renderDemandCompare(D, dayTo, P.ms > 365 * 86400e3 || (P.k === "custom" && customRange.to - customRange.from > 365 * 86400e3) ? dayFrom : null);
 }
 
