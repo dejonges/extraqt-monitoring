@@ -54,6 +54,11 @@ jobs:
           INSTALLATIONS: ${{ secrets.INSTALLATIONS }}
         run: |
           W="npx --yes wrangler@4.158.0"
+          export CLOUDFLARE_ACCOUNT_ID=$(printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | tr -d '[:space:]')
+          export CLOUDFLARE_API_TOKEN=$(printf '%s' "$CLOUDFLARE_API_TOKEN" | tr -d '[:space:]')
+          if ! printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | grep -qE '^[0-9a-f]{32}$'; then
+            echo "::error::CLOUDFLARE_ACCOUNT_ID ziet er niet uit als een Account ID (verwacht 32 tekens 0-9/a-f, nu ${#CLOUDFLARE_ACCOUNT_ID} tekens)"; exit 1
+          fi
           $W deploy 2>&1 | tee deploy.log
           U=$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' deploy.log | head -1)
           python3 -c 'import json,os; print(json.dumps({k: os.environ.get(k) or ("{}" if k == "INSTALLATIONS" else "") for k in ["INFLUX_URL","INFLUX_ORG","INFLUX_BUCKET","INFLUX_TOKEN","DASHBOARD_PASSWORD","INSTALLATIONS"]}))' > "$RUNNER_TEMP/s.json"
