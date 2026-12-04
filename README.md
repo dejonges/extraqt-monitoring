@@ -27,3 +27,5 @@ Hoofdpagina met alle installaties, KPI's en meldingen; doorklikken naar een deta
 Drempels staan bovenaan `site/app.js` (`RULES`): offline na 15 min zonder data, actieve en recente Ecoforest-alarmbits
 (`Al_*`, `Alarma_*`, `Alarm_Staus_*`, `Apagado_Seguridad`), brine naar de bron kouder dan −3 °C, ΔT bronzijde buiten 0,3–5 K
 tijdens werking, SPF over 24 u onder 2,5.
+
+Buitentemperatuur ter controle van de voeler: Open-Meteo (gratis, zonder sleutel), op basis van de locatie of coördinaten die je via "Naam wijzigen" invult.

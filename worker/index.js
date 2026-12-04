@@ -99,7 +99,7 @@ export default {
         const b = await req.json().catch(() => null);
         if (!b || typeof b !== "object") return json({ error: "Ongeldige inhoud" }, 400, h);
         const clean = {};
-        for (const k of ["name", "location", "note"]) if (typeof b[k] === "string") clean[k] = b[k].slice(0, 200);
+        for (const k of ["name", "location", "note", "coords"]) if (typeof b[k] === "string") clean[k] = b[k].slice(0, 200);
         if (typeof b.hidden === "boolean") clean.hidden = b.hidden;
         kv[id] = clean;
         await env.META.put("installations", JSON.stringify(kv));

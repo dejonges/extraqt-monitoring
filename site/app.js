@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.3 (2026-12-04)";
+const VERSION = "v0.4 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -423,7 +423,8 @@ async function renderDetail(m) {
         ${cfg.note ? `<div class="note">${esc(cfg.note)}</div>` : ""}
         <form id="metaForm" class="card row" style="margin-top:8px" hidden>
           <input id="mName" placeholder="Naam" value="${esc(cfg.name || "")}">
-          <input id="mLoc" placeholder="Locatie" value="${esc(cfg.location || "")}">
+          <input id="mLoc" placeholder="Locatie (gemeente)" value="${esc(cfg.location || "")}">
+          <input id="mCoords" placeholder="Coördinaten lat, lon (optioneel)" value="${esc(cfg.coords || "")}">
           <input id="mNote" placeholder="Opmerking" value="${esc(cfg.note || "")}" style="min-width:220px">
           <label class="muted"><input type="checkbox" id="mHidden" ${cfg.hidden ? "checked" : ""}> verbergen in lijst</label>
           <button class="primary" type="submit">Bewaren</button><span id="mMsg" class="muted"></span>
@@ -454,7 +455,7 @@ async function renderDetail(m) {
   $("#editMeta").addEventListener("click", (e) => { e.preventDefault(); $("#metaForm").hidden = !$("#metaForm").hidden; });
   $("#metaForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const body = { name: $("#mName").value.trim(), location: $("#mLoc").value.trim(), note: $("#mNote").value.trim(), hidden: $("#mHidden").checked };
+    const body = { name: $("#mName").value.trim(), location: $("#mLoc").value.trim(), coords: $("#mCoords").value.trim(), note: $("#mNote").value.trim(), hidden: $("#mHidden").checked };
     try {
       await api("/installations/" + encodeURIComponent(m), { method: "PUT", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
       state.config[m] = { ...(state.config[m] || {}), ...body };
@@ -532,6 +533,7 @@ async function renderDetail(m) {
     tile("Brine min. naar bron", fmt(minOf("srcOut")), "°C", `waarschuwing < ${RULES.brineMinC} °C`),
     starts != null ? tile("Starts (geschat)", starts, "", `≈ ${fmt(starts / (P.ms / 86400e3), 1)} per dag`) : "",
     tile("Datadekking", fmt(Math.min(100, cover * 100), 0), "%", "uren met meting"),
+    S.out ? `<div class="tile" id="tWeather"><div class="l">Buitenvoeler − weerdienst</div><div class="v">…</div><div class="d">gemiddeld verschil</div></div>` : "",
   ].join("");
 
   $("#dIssues").innerHTML = (inst.issues || []).map((i) => `<li><span class="badge ${i.level}">${i.level === "critical" ? "Alarm" : "Let op"}</span>${esc(i.text)}</li>`).join("") || `<li class="muted">Geen meldingen op dit moment.</li>`;
@@ -552,6 +554,7 @@ async function renderDetail(m) {
   plot("cSrc", [line("srcIn", "--s1"), line("srcOut", "--s7"), line("lakeIn", "--s3"), line("lakeOut", "--s4")], "°C",
     { shapes: [{ type: "line", xref: "paper", x0: 0, x1: 1, y0: RULES.brineMinC, y1: RULES.brineMinC, line: { color: css("--critical"), width: 1, dash: "dot" } }] });
   plot("cSup", [line("sup", "--s2"), line("ret", "--s5"), line("out", "--s6")], "°C");
+  addWeather(cfg, P, S, line).catch((err) => setWeatherNote("Weerdienst niet beschikbaar: " + err.message));
   if (S.heat && S.elec) {
     const y = S.heat.y.map((h, i) => { const el = S.elec.y[i]; return h != null && el != null && el > 0.3 && h > RULES.runKw ? h / el : null; });
     plot("cCop", [{ x: S.heat.x, y, name: "COP", type: "scatter", mode: "lines", line: { color: css("--s1"), width: 2 }, connectgaps: false, hovertemplate: "%{y:.2f}" }], "",
@@ -570,6 +573,69 @@ async function renderDetail(m) {
   ], "kWh", { barmode: "group", bargap: 0.25, bargroupgap: 0.08 });
   plot("cSpf", [{ x: days, y: days.map((d) => (D.get(d).elec > 1 ? D.get(d).heat / D.get(d).elec : null)), name: "SPF", type: "scatter", mode: "lines+markers",
     line: { color: css("--s1"), width: 2 }, marker: { size: 8 }, hovertemplate: "%{y:.2f}" }], "", { showlegend: false, yaxis: { rangemode: "tozero" } });
+}
+
+// ---------- buitentemperatuur van een weerdienst (Open-Meteo, gratis, zonder sleutel) ----------
+const geoCache = {};
+async function coordsOf(cfg) {
+  const c = (cfg.coords || "").match(/(-?\d+(?:\.\d+)?)\s*[,; ]\s*(-?\d+(?:\.\d+)?)/);
+  if (c) return { lat: +c[1], lon: +c[2], src: "coördinaten" };
+  const loc = (cfg.location || "").trim();
+  if (!loc) return null;
+  if (!(loc in geoCache)) {
+    const r = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(loc)}&count=1&language=nl&format=json`);
+    const j = await r.json();
+    const g = j.results && j.results[0];
+    geoCache[loc] = g ? { lat: g.latitude, lon: g.longitude, src: `${g.name}${g.admin1 ? ", " + g.admin1 : ""}` } : null;
+  }
+  return geoCache[loc];
+}
+
+async function loadWeather(lat, lon, P) {
+  const now = Date.now();
+  const from = P.k === "custom" ? customRange.from : now - P.ms;
+  const to = P.k === "custom" ? customRange.to : now;
+  const day = (t) => new Date(t).toISOString().slice(0, 10);
+  const urls = [];
+  const recentFrom = Math.max(from, now - 90 * 86400e3);
+  if (to > recentFrom) {
+    const past = Math.min(92, Math.ceil((now - recentFrom) / 86400e3) + 1);
+    urls.push(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=temperature_2m&past_days=${past}&forecast_days=1&timezone=UTC`);
+  }
+  if (from < now - 90 * 86400e3) {
+    urls.push(`https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lon}&hourly=temperature_2m&start_date=${day(from)}&end_date=${day(Math.min(to, now - 86400e3))}&timezone=UTC`);
+  }
+  const pts = new Map();
+  for (const u of urls) {
+    const j = await (await fetch(u)).json();
+    if (j.error) throw new Error(j.reason || "fout");
+    j.hourly.time.forEach((t, i) => { const ms = Date.parse(t + "Z"); const v = j.hourly.temperature_2m[i]; if (v != null && ms >= from && ms <= Math.min(to, now)) pts.set(ms, v); });
+  }
+  const xs = [...pts.keys()].sort((a, b) => a - b);
+  return { x: xs.map((t) => new Date(t).toISOString()), y: xs.map((t) => pts.get(t)), byHour: pts };
+}
+
+function setWeatherNote(text) {
+  const t = $("#tWeather"); if (t) { t.querySelector(".v").textContent = "–"; t.querySelector(".d").textContent = text; }
+}
+
+async function addWeather(cfg, P, S, line) {
+  if (!S.out) return;
+  const c = await coordsOf(cfg);
+  if (!c) { setWeatherNote("vul een locatie in via Naam wijzigen"); return; }
+  const w = await loadWeather(c.lat, c.lon, P);
+  plot("cSup", [line("sup", "--s2"), line("ret", "--s5"), line("out", "--s6"),
+    { x: w.x, y: w.y, name: "Buiten (weerdienst)", type: "scatter", mode: "lines", line: { color: css("--s6"), width: 2, dash: "dot" }, hovertemplate: "%{y:.1f}" }], "°C");
+  // gemiddeld verschil voeler − weerdienst per uur
+  const hourly = new Map();
+  S.out.x.forEach((t, i) => { const v = S.out.y[i]; if (v == null) return; const h = Math.floor(Date.parse(t) / 3600e3) * 3600e3; const o = hourly.get(h) || [0, 0]; o[0] += v; o[1]++; hourly.set(h, o); });
+  let sum = 0, n = 0;
+  for (const [h, [tot, cnt]] of hourly) { const wv = w.byHour.get(h); if (wv != null) { sum += tot / cnt - wv; n++; } }
+  const t = $("#tWeather");
+  if (t) {
+    t.querySelector(".v").innerHTML = n ? `${sum / n >= 0 ? "+" : ""}${fmt(sum / n)}<small>K</small>` : "–";
+    t.querySelector(".d").textContent = n ? `${n} u vergeleken · ${c.src}` : "geen overlappende uren";
+  }
 }
 
 async function plotSensors(inst, ids, P, el) {
