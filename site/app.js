@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const VERSION = "v0.6 (2026-12-04)";
+const VERSION = "v0.6.1 (2026-12-04)";
 const PROXY = (window.EXTRAQT_PROXY || "").replace(/\/$/, "");
 const SKEY = "extraqt.session";
 
@@ -720,12 +720,13 @@ async function renderAnalyses(inst, P, S) {
   };
   const cur = keysCur.map((k) => groups.get(k).reduce((a, o) => a + o.heat, 0));
   const prev = keysCur.map((k) => sameDays(k, 1));
+  const prev2 = keysCur.map((k) => sameDays(k, 2));
   const avgAll = keysCur.map((k, i) => {
     const vals = [cur[i]]; for (let n = 1; n <= 6; n++) { const v = sameDays(k, n); if (v) vals.push(v.sum); }
     return vals.length > 1 ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
   });
   const cover = keysCur.map((k) => groups.get(k).length / daysIn(k));
-  const label = (k) => (monthly ? new Date(k + "-15").toLocaleDateString("nl-BE", { month: "short", year: "numeric" }) : new Date(k).toLocaleDateString("nl-BE", { day: "numeric", month: "short" }));
+  const label = (k) => (monthly ? new Date(k.slice(0, 7) + "-15").toLocaleDateString("nl-BE", { month: "short", year: "numeric" }) : new Date(k).toLocaleDateString("nl-BE", { day: "numeric", month: "short" }));
   const xs = keysCur.map(label);
   const pct = keysCur.map((k, i) => (prev[i] && prev[i].sum > 0 ? (cur[i] / prev[i].sum - 1) * 100 : null));
   const coverTxt = keysCur.map((k, i) => (monthly ? `${groups.get(k).length} van ${daysIn(k)} dagen met data` : ""));
@@ -735,16 +736,17 @@ async function renderAnalyses(inst, P, S) {
       text: pct.map((p) => (p == null ? "" : `${p >= 0 ? "+" : "−"}${Math.abs(p).toFixed(0)} %`)), textposition: "outside", textfont: { color: css("--ink") }, cliponaxis: false,
       customdata: coverTxt, hovertemplate: "%{y:,.0f} kWh<br>%{customdata}<extra>Deze periode</extra>" },
     { x: xs, y: prev.map((p) => (p ? p.sum : null)), name: "Jaar ervoor (zelfde dagen)", type: "bar", marker: { color: css("--s1") + "40", line: { color: css("--s1"), width: 1.5 } }, hovertemplate: "%{y:,.0f} kWh<extra>Jaar ervoor</extra>" },
-    { x: xs, y: avgAll, name: "Gemiddelde alle jaren", type: "scatter", mode: "lines+markers", line: { color: css("--s2"), width: 2 }, marker: { color: css("--s2"), size: 9, line: { color: css("--surface") || "#fff", width: 2 } }, hovertemplate: "%{y:,.0f} kWh<extra>Gemiddelde</extra>" },
-  ], "kWh", { barmode: "group", bargap: 0.3, bargroupgap: 0.06, xaxis: { type: "category" }, yaxis: { rangemode: "tozero" }, margin: { l: 56, r: 12, t: 24, b: 36 } });
+    prev2.some(Boolean) && { x: xs, y: prev2.map((p) => (p ? p.sum : null)), name: "2 jaar ervoor", type: "bar", marker: { color: css("--grid"), line: { color: css("--ink-2"), width: 1.5 } }, hovertemplate: "%{y:,.0f} kWh<extra>2 jaar ervoor</extra>" },
+    { x: xs, y: avgAll, name: "Gemiddelde alle jaren", type: "scatter", mode: "markers", marker: { color: css("--s2"), size: 34, symbol: "line-ew", line: { color: css("--s2"), width: 3 } }, hovertemplate: "%{y:,.0f} kWh<extra>Gemiddelde</extra>" },
+  ].filter(Boolean), "kWh", { barmode: "group", bargap: 0.3, bargroupgap: 0.06, xaxis: { type: "category" }, yaxis: { rangemode: "tozero" }, margin: { l: 56, r: 12, t: 24, b: 36 }, legend: { orientation: "h", y: 1.18, x: 0, font: { size: 11 } } });
   const both = keysCur.map((k, i) => i).filter((i) => prev[i]);
   const tot = (idx, f) => idx.reduce((a, i) => a + f(i), 0);
-  const missing = keysCur.filter((k, i) => !prev[i]).map(label);
+  const missing = keysCur.filter((k, i) => !prev[i]).map((k) => label(shift(monthly ? k + "-01" : k, 1)).replace(/^1 /, ""));
   const first = [...D.keys()].sort()[0];
   $("#aDemandNote").textContent = (both.length
     ? `Op dezelfde kalenderdagen: ${fmt(tot(both, (i) => cur[i]), 0)} kWh tegenover ${fmt(tot(both, (i) => prev[i].sum), 0)} kWh het jaar ervoor (${fmt((tot(both, (i) => cur[i]) / tot(both, (i) => prev[i].sum) - 1) * 100, 0)} %, niet gecorrigeerd voor het weer).`
     : "Nog geen vergelijkbare data van het jaar ervoor.")
-    + (missing.length ? ` Geen data het jaar ervoor voor: ${missing.join(", ")}.` : "")
+    + (missing.length ? ` Onvoldoende data in: ${missing.join(", ")}.` : "")
     + (cover.some((c) => c < 0.8) ? " Lichtere balk = onvolledige maand." : "")
     + ` Historiek vanaf ${first || "–"}.`;
 }
