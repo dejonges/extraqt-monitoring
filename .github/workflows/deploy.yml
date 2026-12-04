@@ -85,7 +85,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Proxy-adres in config.js
-        run: echo "window.EXTRAQT_PROXY = \"${{ needs.proxy.outputs.url }}\";" > site/config.js
+        run: |
+          echo "window.EXTRAQT_PROXY = \"${{ needs.proxy.outputs.url }}\";" > site/config.js
+          V=${GITHUB_SHA::8}
+          sed -i "s|src=\"app.js\"|src=\"app.js?v=$V\"|; s|href=\"style.css\"|href=\"style.css?v=$V\"|; s|src=\"config.js\"|src=\"config.js?v=$V\"|" site/index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
