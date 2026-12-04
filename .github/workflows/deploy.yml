@@ -38,37 +38,31 @@ jobs:
           [ -z "$F" ] && miss="$miss INFLUX_TOKEN"; [ -z "$G" ] && miss="$miss DASHBOARD_PASSWORD"
           if [ -n "$miss" ]; then echo "::error::Ontbrekende secrets:$miss"; exit 1; fi
       - uses: actions/checkout@v4
-      - id: deploy
-        uses: cloudflare/wrangler-action@v3
+      - uses: actions/setup-node@v4
         with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          wranglerVersion: "4.158.0"
-          workingDirectory: worker
-          command: deploy
-          secrets: |
-            INFLUX_URL
-            INFLUX_ORG
-            INFLUX_BUCKET
-            INFLUX_TOKEN
-            DASHBOARD_PASSWORD
-            INSTALLATIONS
+          node-version: "22"
+      - id: url
+        working-directory: worker
         env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           INFLUX_URL: ${{ secrets.INFLUX_URL }}
           INFLUX_ORG: ${{ secrets.INFLUX_ORG }}
           INFLUX_BUCKET: ${{ secrets.INFLUX_BUCKET }}
           INFLUX_TOKEN: ${{ secrets.INFLUX_TOKEN }}
           DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
-          INSTALLATIONS: ${{ secrets.INSTALLATIONS || '{}' }}
-      - id: url
-        env:
-          U: ${{ steps.deploy.outputs.deployment-url }}
-          OUT: ${{ steps.deploy.outputs.command-output }}
+          INSTALLATIONS: ${{ secrets.INSTALLATIONS }}
         run: |
-          if [ -z "$U" ]; then U=$(printf '%s' "$OUT" | grep -oE 'https://[a-z0-9.-]+\.workers\.dev' | head -1); fi
+          W="npx --yes wrangler@4.158.0"
+          $W deploy 2>&1 | tee deploy.log
+          U=$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' deploy.log | head -1)
+          python3 -c 'import json,os; print(json.dumps({k: os.environ.get(k) or ("{}" if k == "INSTALLATIONS" else "") for k in ["INFLUX_URL","INFLUX_ORG","INFLUX_BUCKET","INFLUX_TOKEN","DASHBOARD_PASSWORD","INSTALLATIONS"]}))' > "$RUNNER_TEMP/s.json"
+          $W secret bulk "$RUNNER_TEMP/s.json"
+          rm -f "$RUNNER_TEMP/s.json"
           echo "Proxy: $U"
           echo "url=$U" >> "$GITHUB_OUTPUT"
-          curl -fsS "$U/health"
+          sleep 5
+          curl -fsS --retry 6 --retry-delay 10 --retry-all-errors "$U/health"
 
   pages:
     needs: proxy
